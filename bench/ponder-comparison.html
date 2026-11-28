@@ -1,0 +1,107 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+.viz{--ours:var(--chart-1);--ponder:var(--chart-2);font-family:var(--font-sans);color:var(--foreground)}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:24px}
+.kpi{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:16px}
+.kpi .v{font-size:32px;font-weight:600;line-height:1.1}
+.kpi .l{font-size:13px;color:var(--muted-foreground);margin-top:6px}
+h3{font-size:15px;font-weight:600;margin:20px 0 2px}
+.sub{font-size:12px;color:var(--muted-foreground);margin-bottom:10px}
+.legend{display:flex;gap:16px;font-size:12px;color:var(--muted-foreground);margin:4px 0 8px;flex-wrap:wrap}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.sw{width:12px;height:12px;border-radius:3px;display:inline-block}
+svg text{font-family:var(--font-sans)}
+table{width:100%;border-collapse:collapse;font-size:13px;margin-top:6px}
+th,td{text-align:right;padding:6px 8px;border-bottom:1px solid var(--border)}
+th:first-child,td:first-child{text-align:left}
+th{color:var(--muted-foreground);font-weight:500}
+td.num{font-variant-numeric:tabular-nums}
+.tip{position:fixed;pointer-events:none;background:var(--popover);color:var(--popover-foreground);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:12px;display:none;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,.2)}
+.note{font-size:12px;color:var(--muted-foreground);margin-top:8px}
+</style></head>
+<body><div class="viz">
+<div class="kpis">
+ <div class="kpi"><div class="v">42×</div><div class="l">fewer requests, measured: Ponder used 9,892 on 41.9% of the range; we used 234 on all of it (~85–100× projected)</div></div>
+ <div class="kpi"><div class="v">49×</div><div class="l">faster, measured: Ponder took 7.4 min for 41.9%; we took 9 s for all of it</div></div>
+ <div class="kpi"><div class="v">~8×</div><div class="l">less memory following the tip (50 MB vs 417 MB); RPC use there is about even</div></div>
+</div>
+
+<h3>RPC requests: backfill blocks 70M–72M</h3>
+<div class="sub">All four contracts, empty cache. Ponder was stopped at 41.9%; the hatched part is a projection. Retries are included in both totals: Ponder had 1 error response, we had 4.</div>
+<div class="legend"><span><i class="sw" style="background:var(--ponder)"></i>Ponder 0.15, measured</span><span><svg width="12" height="12"><rect width="12" height="12" rx="3" fill="url(#hatch)"/></svg>Ponder, projected</span><span><i class="sw" style="background:var(--ours)"></i>Ours</span></div>
+<svg id="req" width="100%" height="110"></svg>
+
+<h3>Wall-clock time: same range</h3>
+<div class="sub">Ponder's own rate limiter starts at 20 req/s and raises the limit 5% at a time; it had only reached ~30 req/s, so the linear projection may overstate its total time.</div>
+<svg id="time" width="100%" height="110"></svg>
+
+<h3>Where the requests went</h3>
+<div class="sub">Ponder fetches the full block for every block with a matching log; zkSync logs already carry <code>blockTimestamp</code>, so we don't.</div>
+<table>
+<tr><th>Method</th><th>Ponder (first 41.9%)</th><th>Ours (100%)</th></tr>
+<tr><td>eth_getBlockByNumber</td><td class="num">8,061</td><td class="num">10</td></tr>
+<tr><td>eth_getLogs</td><td class="num">1,829</td><td class="num">208</td></tr>
+<tr><td>eth_call, preflight, other</td><td class="num">2</td><td class="num">16</td></tr>
+<tr><td>of which error responses (429, range limit, etc.)</td><td class="num">1</td><td class="num">4</td></tr>
+<tr><td><b>Total</b></td><td class="num"><b>9,892</b></td><td class="num"><b>234</b></td></tr>
+</table>
+
+<h3>Memory (resident set size, sampled every 0.5 s)</h3>
+<div class="sub">Ponder runs on Node with its embedded database (PGlite); ours runs on Bun with SQLite.</div>
+<svg id="mem" width="100%" height="110"></svg>
+<table>
+<tr><th></th><th>Ponder</th><th>Ours</th></tr>
+<tr><td>Following the tip, steady state (median)</td><td class="num">417 MB</td><td class="num">50 MB</td></tr>
+<tr><td>Following the tip, peak during startup</td><td class="num">644 MB</td><td class="num">52 MB</td></tr>
+<tr><td>Backfill of 71.8M–72M, peak</td><td class="num">787 MB</td><td class="num">81 MB*</td></tr>
+<tr><td>Backfill of 71.8M–72M, complete run: time / requests</td><td class="num">200 s / 3,436</td><td class="num">1.9 s / 51</td></tr>
+<tr><td>Disk after that backfill</td><td class="num">48 MB</td><td class="num">4 MB</td></tr>
+</table>
+<div class="note">*Our backfill finished in under 2 s, so only 4 samples were taken; the steady-state tip figure is the more reliable one.</div>
+
+<h3>Following the tip: 3-minute window, websocket on</h3>
+<table>
+<tr><th></th><th>Ponder</th><th>Ours</th></tr>
+<tr><td>Blocks followed</td><td class="num">24</td><td class="num">24</td></tr>
+<tr><td>RPC requests (HTTP + websocket)</td><td class="num">0</td><td class="num">3</td></tr>
+<tr><td>Requests per block with matching events*</td><td class="num">2</td><td class="num">1</td></tr>
+</table>
+<div class="note">Our 3 requests are the once-a-minute finality check. *From reading the code; no block in the window had governance events. The per-block hash check above finality stays on in both measurements.</div>
+</div>
+<div class="tip" id="tip"></div>
+<svg width="0" height="0" style="position:absolute"><defs><pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" style="fill:var(--chart-2)" opacity=".25"/><line x1="0" y1="0" x2="0" y2="6" style="stroke:var(--chart-2)" stroke-width="2"/></pattern></defs></svg>
+<script>
+const tip=document.getElementById('tip');
+function show(e,t){tip.innerHTML=t;tip.style.display='block';tip.style.left=Math.min(e.clientX+12,innerWidth-tip.offsetWidth-8)+'px';tip.style.top=(e.clientY+12)+'px'}
+function hide(){tip.style.display='none'}
+function bars(id,rows,max){
+ const svg=document.getElementById(id),W=svg.clientWidth,L=70,R=150,bw=W-L-R,bh=28,gap=14;let y=8,h='';
+ 
+ rows.forEach(r=>{
+  h+=`<text x="${L-10}" y="${y+bh/2+4}" text-anchor="end" font-size="13" fill="var(--foreground)">${r.name}</text>`;
+  let x=L;
+  r.segs.forEach((s,i)=>{const w=Math.max(3,s.v/max*bw-(i<r.segs.length-1?2:0));
+   const last=i===r.segs.length-1;
+   h+=`<rect class="hit" data-t="${s.tip}" x="${x}" y="${y}" width="${w}" height="${bh}" rx="${last?4:0}" style="fill:${s.fill}"/>`;
+   if(!last)h+=`<rect x="${x}" y="${y}" width="${Math.min(4,w)}" height="${bh}" style="fill:${s.fill}"/>`;
+   x+=w+2;});
+  h+=`<text x="${x+6}" y="${y+bh/2+4}" font-size="13" fill="var(--foreground)" font-variant-numeric="tabular-nums">${r.label}</text>`;
+  y+=bh+gap;});
+ h+=`<line x1="${L}" y1="2" x2="${L}" y2="${y-gap+6}" stroke="var(--border)"/>`;
+ svg.innerHTML=h;svg.setAttribute('height',y);
+ svg.querySelectorAll('.hit').forEach(el=>{el.addEventListener('mousemove',e=>show(e,el.dataset.t));el.addEventListener('mouseleave',hide)});
+}
+function draw(){
+ bars('req',[
+  {name:'Ponder',label:'9,892 → ~20–24k',segs:[{v:9892,fill:'var(--chart-2)',tip:'Ponder measured: <b>9,892</b> requests for 41.9% of the range'},{v:23600-9892,fill:'url(#hatch)',tip:'Ponder projected total: <b>~20k–23.6k</b><br>low end: one block fetch per log block (15,915) plus getLogs<br>high end: linear from 41.9%'}]},
+  {name:'Ours',label:'234',segs:[{v:234,fill:'var(--chart-1)',tip:'Ours: <b>234</b> requests for the full range'}]}],23600);
+ bars('time',[
+  {name:'Ponder',label:'7.4 min → ≤ ~17.6 min',segs:[{v:444,fill:'var(--chart-2)',tip:'Ponder measured: <b>444 s</b> (7.4 min) for 41.9%'},{v:1056-444,fill:'url(#hatch)',tip:'Linear projection: <b>~1,056 s</b> (17.6 min)<br>Likely lower: its rate limiter was still ramping up'}]},
+  {name:'Ours',label:'9 s',segs:[{v:9,fill:'var(--chart-1)',tip:'Ours: <b>9 s</b> for the full range'}]}],1056);
+}
+function drawMem(){bars('mem',[
+  {name:'Ponder',label:'417 MB',segs:[{v:417,fill:'var(--chart-2)',tip:'Ponder, following the tip: <b>417 MB</b> median (peak 644 MB)'}]},
+  {name:'Ours',label:'50 MB',segs:[{v:50,fill:'var(--chart-1)',tip:'Ours, following the tip: <b>50 MB</b> median (peak 52 MB)'}]}],417)}
+draw();drawMem();addEventListener('resize',drawMem);addEventListener('resize',draw);
+</script></body></html>

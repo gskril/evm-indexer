@@ -1,0 +1,9 @@
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "deploy": {
+    "startCommand": "bun examples/zksync-governance.ts",
+    "healthcheckPath": "/ready",
+    "healthcheckTimeout": 900,
+    "restartPolicyType": "ON_FAILURE"
+  }
+}
