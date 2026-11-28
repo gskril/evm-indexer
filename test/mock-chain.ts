@@ -9,6 +9,7 @@ export const COUNTER2 = '0x00000000000000000000000000000000000c0de2'
 export const counterAbi = parseAbi(['event Inc(address indexed who, uint256 amount)', 'function value() view returns (uint256)'])
 export const INC = toEventSelector(counterAbi[0])
 const EOA = '0x000000000000000000000000000000000000beef'
+const ARBOS = '0x00000000000000000000000000000000000a4b05'
 
 export type MockLog = { who: `0x${string}`; amount: bigint; address?: `0x${string}` }
 type Block = { number: number; hash: `0x${string}`; parentHash: `0x${string}`; timestamp: number; logs: MockLog[]; bloom: `0x${string}` }
@@ -33,6 +34,8 @@ export class MockChain {
   getLogsCalls: any[] = []
   server!: ReturnType<typeof Bun.serve>
   private sockets = new Set<any>()
+  /** When true, every block starts with an Arbitrum-style ArbOS internal tx (type 0x6a, nonce 0, never increments). */
+  arbitrumSystemTx = false
   /** When true, ws accepts connections but never sends heads (to test the stale watchdog). */
   wsSilent = false
 
@@ -72,7 +75,10 @@ export class MockChain {
   private header(b: Block, full = false) {
     return {
       number: toHex(b.number), hash: b.hash, parentHash: b.parentHash, timestamp: toHex(b.timestamp), logsBloom: b.bloom,
-      transactions: [{ hash: keccak256(toHex(`tx${b.hash}`)), from: EOA, nonce: toHex(b.number), type: '0x2' }].map((t) => (full ? t : t.hash)),
+      transactions: [
+        ...(this.arbitrumSystemTx ? [{ hash: keccak256(toHex(`sys${b.hash}`)), from: ARBOS, nonce: '0x0', type: '0x6a' }] : []),
+        { hash: keccak256(toHex(`tx${b.hash}`)), from: EOA, nonce: toHex(b.number), type: '0x2' },
+      ].map((t) => (full ? t : t.hash)),
     }
   }
   private rawLogs(b: Block) {
@@ -94,8 +100,10 @@ export class MockChain {
       case 'eth_blockNumber': return toHex(this.head())
       case 'eth_getCode': return '0x6000'
       case 'eth_getBlockByNumber': { const b = this.blockAt(params[0]); return b ? this.header(b, params[1]) : null }
-      case 'eth_getTransactionCount': return this.archive ? toHex(Number(params[1]) + 1) : '0x0'
+      case 'eth_getTransactionCount': return this.archive && params[0] !== ARBOS ? toHex(Number(params[1]) + 1) : '0x0'
       case 'eth_getTransactionReceipt': {
+        const sys = this.blocks.find((x) => keccak256(toHex(`sys${x.hash}`)) === params[0])
+        if (sys) return { transactionHash: params[0], blockNumber: toHex(sys.number), logs: [] }
         const b = this.blocks.find((x) => keccak256(toHex(`tx${x.hash}`)) === params[0])
         return b ? { transactionHash: params[0], blockNumber: toHex(b.number), logs: [{}] } : null
       }

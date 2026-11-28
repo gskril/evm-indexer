@@ -176,6 +176,15 @@ test('non-archive node is rejected before indexing', async () => {
   await expect(indexer(c).start()).rejects.toBeInstanceOf(PreflightError)
 })
 
+test('preflight skips L2 system txs whose nonce never increments (Arbitrum 0x6a)', async () => {
+  const c = chain(10, every3)
+  c.arbitrumSystemTx = true
+  c.finalizedLag = 0
+  const ix = indexer(c, { stopAtBlock: 10 })
+  await ix.start()
+  expect(at(ix)).toBe(10n)
+})
+
 test('handler failure leaves no partial state (atomic chunks)', async () => {
   const c = chain(30, every3)
   const ix = indexer(c, { initialBlockRange: 100 }, (amount) => { if (amount === 21n) throw new Error('boom') })

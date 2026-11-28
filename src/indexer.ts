@@ -1046,8 +1046,9 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
   async chainLive() {
     const chains = Object.values(this.chains).filter((c) => c.hasContracts)
     if (!chains.every((c) => c.isLive)) return
-    await this.goLive()
+    // Set before goLive(): publish() makes /ready true, and /status must not say 'catchup' meanwhile.
     if (this.phase !== 'failed') this.phase = 'live'
+    await this.goLive()
   }
 
   /** Stop indexing and release this process's lease on its tables (the database stays open for reads). */

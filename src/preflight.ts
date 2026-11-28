@@ -86,6 +86,15 @@ export async function preflight(opts: {
   }
 }
 
+/**
+ * Transaction types whose sender nonce is the account nonce and increments: legacy, 2930, 1559,
+ * 4844, 7702, and zkSync's EIP-712 (0x71). L2 system/deposit types are excluded because their
+ * `nonce` field is not the sender's account nonce: OP deposits (0x7e), zkSync priority (0xff), and
+ * Arbitrum's 0x64-0x6a (every Arbitrum block starts with an ArbOS internal tx, type 0x6a from
+ * 0x…0a4b05, nonce 0, which never increments).
+ */
+const USER_TX_TYPES = new Set(['0x0', '0x1', '0x2', '0x3', '0x4', '0x71'])
+
 async function findBlockWithTx(rpc: HttpRpc, from: bigint, name: string) {
   // Scan forward from the start block for a regular (non-system) transaction.
   for (let b = from; b < from + 200n; b += 10n) {
@@ -95,7 +104,7 @@ async function findBlockWithTx(rpc: HttpRpc, from: bigint, name: string) {
       if (blk instanceof RpcError) throw new PreflightError(`${name}: eth_getBlockByNumber failed: ${blk.message}`)
       if (blk === null) throw new PreflightError(`${name}: block history unavailable (block ${b} returned null)`)
       const tx = blk.transactions.find(
-        (t) => t.from && !/^0x0+$/.test(t.from) && !/^0x0+8001$/i.test(t.from) && t.type !== '0xff' && t.type !== '0x7e',
+        (t) => t.from && !/^0x0+$/.test(t.from) && !/^0x0+8001$/i.test(t.from) && (t.type === undefined || USER_TX_TYPES.has(t.type)),
       )
       if (tx) return { block: blk, tx }
     }
