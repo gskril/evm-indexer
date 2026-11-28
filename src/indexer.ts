@@ -1067,6 +1067,7 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
   private stopped = false
   private superseded = false
   private published = false
+  private publishing?: Promise<void>
   private server?: ReturnType<typeof Bun.serve>
 
   constructor(config: IndexerConfig<S, C, Ch>) {
@@ -1174,7 +1175,8 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
     if (this.phase !== 'failed') this.phase = chains.every((c) => c.phase === 'stopped') ? 'stopped' : 'live'
     if (this.published) return
     try {
-      await this.goLive()
+      // Chains can reach their heads at the same moment: one swap at a time.
+      await (this.publishing ??= this.goLive().finally(() => (this.publishing = undefined)))
     } catch (e) {
       // Retried here too, since a chain that reached stopAtBlock gets no more heads.
       this.lastError = (e as Error).message
