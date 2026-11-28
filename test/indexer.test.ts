@@ -161,7 +161,8 @@ test('silent websocket is detected by the stale watchdog', async () => {
 test('bloom lets tip skip eth_getLogs for blocks without matches', async () => {
   const c = chain(10)
   c.finalizedLag = 0
-  const ix = indexer(c)
+  // Large tipDistance: always block by block (a slow commit must not turn this into a range catch-up).
+  const ix = indexer(c, { tipDistance: 1000 })
   await ix.start()
   const before = c.calls.eth_getLogs ?? 0
   for (let i = 0; i < 20; i++) { c.mine(i === 10 ? [{ who: A, amount: 1n }] : []); await Bun.sleep(40) }
@@ -629,4 +630,41 @@ test('finality passing the cursor mid-catch-up anchors the new boundary: a reorg
   await until(() => at(ix) === BigInt(c.head()) && metrics(ix).reorgs > 0)
   expect(ix.status().chains.local.lastError).toBeNull()
   expect(await state(ix)).toEqual(truth(c))
+})
+
+test('factory child found in an earlier chunk: prefetched later chunks still fetch its logs', async () => {
+  const CHILD = '0x00000000000000000000000000000000000c41d0'
+  // The "factory" event is Counter's Inc(who): `who` is the child. The child then emits its own Incs.
+  const c = chain(12, (i) => (i === 1 ? [{ who: CHILD, amount: 1n }] : i >= 2 && i <= 6 ? [{ who: A, amount: BigInt(i), address: CHILD }] : []))
+  c.finalizedLag = 0
+  const ix = createIndexer({
+    chains: { local: { id: c.chainId, rpc: c.url, initialBlockRange: 1, maxBlockRange: 1, concurrency: 4, stopAtBlock: 12 } },
+    ...freshDb(),
+    log: () => {},
+    schema: { seen: table({ id: t.text().primaryKey(), amount: t.bigint().notNull() }) },
+    contracts: { Child: { abi: counterAbi, chain: 'local', startBlock: 0, factory: { address: COUNTER, event: counterAbi[0], parameter: 'who' } } },
+  })
+  ix.on('Child:Inc', async ({ event, db }) => { await db.insert('seen', { id: event.id, amount: event.args.amount }) })
+  indexers.push(ix)
+  await ix.start()
+  const rows = await ix.db.selectFrom('seen').select('amount').orderBy('amount').execute()
+  expect(rows.map((r) => r.amount)).toEqual([2n, 3n, 4n, 5n, 6n])
+})
+
+test('typed reader: between and nested predicates on bigint columns', async () => {
+  const c = chain(12, every3)
+  c.finalizedLag = 0
+  const s3 = { item: table({ id: t.text().primaryKey(), amount: t.bigint().notNull() }), other: table({ id: t.text().primaryKey(), amount: t.int().notNull() }) }
+  const ix = createIndexer({ chains: { local: { id: c.chainId, rpc: c.url, stopAtBlock: 12 } }, ...freshDb(), log: () => {}, schema: s3, contracts: { Counter: { abi: counterAbi, chain: 'local', address: COUNTER, startBlock: 0 } } })
+  ix.on('Counter:Inc', async ({ event, db }) => {
+    await db.insert('item', { id: event.id, amount: event.args.amount * 10n ** 20n })
+    await db.insert('other', { id: event.id, amount: Number(event.args.amount) })
+  })
+  indexers.push(ix)
+  await ix.start()
+  const between = await ix.db.selectFrom('item').select('amount').where((eb) => eb.between('amount', 3n * 10n ** 20n, 9n * 10n ** 20n)).orderBy('amount').execute()
+  expect(between.map((r) => r.amount)).toEqual([3n, 6n, 9n].map((x) => x * 10n ** 20n))
+  // Inner unqualified `amount` is item.amount (bigint), even though the outer table also has an int `amount`.
+  const nested = await ix.db.selectFrom('other').select('id').where('id', 'in', (qb) => qb.selectFrom('item').select('id').where('amount', '>', 6n * 10n ** 20n)).orderBy('id').execute()
+  expect(nested.length).toBe(2)
 })

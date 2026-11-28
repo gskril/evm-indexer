@@ -45,7 +45,7 @@ export function decodeValue(kind: ColumnKind, v: unknown, dialect: Dialect): unk
 type Node = any
 const logical = (name: string) => name.replace(/__[a-z0-9]+$/, '') // physical tables are `<table>__<instance>`
 const tableName = (n: Node): string | undefined => (n?.kind === 'TableNode' ? n.table?.identifier?.name : undefined)
-const COMPARISONS = new Set(['=', '==', '!=', '<>', '<', '<=', '>', '>=', 'in', 'not in', 'is', 'is not'])
+const COMPARISONS = new Set(['=', '==', '!=', '<>', '<', '<=', '>', '>=', 'in', 'not in', 'is', 'is not', 'between', 'not between', 'between symmetric', 'not between symmetric'])
 
 export class IndexerPlugin implements KyselyPlugin {
   private kinds: ColumnKinds
@@ -60,7 +60,9 @@ export class IndexerPlugin implements KyselyPlugin {
     this.dialect = opts.dialect ?? 'postgres'
     this.kinds = {}
     for (const [t, def] of Object.entries(schema)) {
-      const cols = def && typeof def === 'object' && 'columns' in def ? def.columns : def
+      // A table definition has `columns` of column objects; a generated kind map has string values.
+      const isTable = def && typeof def === 'object' && def.columns && typeof def.columns === 'object' && Object.values(def.columns).every((v) => v && typeof v === 'object')
+      const cols = isTable ? def.columns : def
       this.kinds[t] = Object.fromEntries(Object.entries(cols as Record<string, any>).map(([c, v]) => [c, typeof v === 'string' ? v : v.kind]))
     }
   }
@@ -102,12 +104,18 @@ export class IndexerPlugin implements KyselyPlugin {
   /** Names visible in a SELECT (table names and aliases) → logical table. Inner scopes shadow outer ones. */
   private scopeOf(node: Node, outer: Map<string, string>): Map<string, string> {
     const scope = new Map(outer)
+    // Tables of this query level, for unqualified columns (inner levels shadow outer ones).
+    const local = new Set<string>()
+    ;(scope as any).local = local
     const add = (n: Node) => {
-      if (n?.kind === 'AliasNode' && n.node?.kind === 'TableNode') scope.set(n.alias.name, logical(tableName(n.node)!))
-      else if (n?.kind === 'TableNode') {
+      if (n?.kind === 'AliasNode' && n.node?.kind === 'TableNode') {
+        scope.set(n.alias.name, logical(tableName(n.node)!))
+        local.add(logical(tableName(n.node)!))
+      } else if (n?.kind === 'TableNode') {
         const name = tableName(n)!
         scope.set(name, logical(name))
         scope.set(logical(name), logical(name))
+        local.add(logical(name))
       }
     }
     for (const f of node.from?.froms ?? []) add(f)
@@ -127,7 +135,9 @@ export class IndexerPlugin implements KyselyPlugin {
     if (!col) return undefined
     if (table) return this.kinds[table]?.[col]
     let kind: ColumnKind | undefined
-    for (const t of new Set(scope.values())) {
+    const local: Set<string> | undefined = (scope as any).local
+    const candidates = local && [...local].some((t) => this.kinds[t]?.[col]) ? local : new Set(scope.values())
+    for (const t of candidates) {
       const k = this.kinds[t]?.[col]
       if (!k) continue
       if (kind && kind !== k) return undefined
@@ -175,6 +185,8 @@ export class IndexerPlugin implements KyselyPlugin {
   // ---------------------------------------------------------------- SQLite predicate encoding
 
   private encodeValue(v: unknown): unknown {
+    // Already-encoded values (e.g. from a query embedded twice) are left alone.
+    if (typeof v === 'string' && v.length >= BIG_WIDTH && /^-?\d+$/.test(v)) return v
     if (typeof v === 'bigint' || typeof v === 'number' || (typeof v === 'string' && /^-?\d+$/.test(v))) return encodeSqliteBigint(BigInt(v as any))
     return v
   }
@@ -182,6 +194,8 @@ export class IndexerPlugin implements KyselyPlugin {
     if (n?.kind === 'ValueNode') return Object.freeze({ ...n, value: this.encodeValue(n.value) })
     if (n?.kind === 'PrimitiveValueListNode') return Object.freeze({ ...n, values: Object.freeze(n.values.map((v: unknown) => this.encodeValue(v))) })
     if (n?.kind === 'ValueListNode') return Object.freeze({ ...n, values: Object.freeze(n.values.map((x: Node) => this.encodeOperand(x))) })
+    // `between a and b`
+    if (n?.kind === 'AndNode') return Object.freeze({ ...n, left: this.encodeOperand(n.left), right: this.encodeOperand(n.right) })
     return n
   }
   private encodePredicates(n: Node, scope: Map<string, string>): Node {

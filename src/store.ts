@@ -80,7 +80,7 @@ type Internal = {
   _coverage: { chain_id: Num; filter: string; from: Num; to: Num }
 }
 
-const FORMAT = '3'
+const FORMAT = '4'
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/
 const PG_TYPE: Record<ColumnKind, string> = { text: 'text', hex: 'text', bigint: 'numeric(78,0)', int: 'bigint', bool: 'boolean', json: 'jsonb' }
 const PG_ARRAY: Record<ColumnKind, [string, string]> = { text: ['text[]', ''], hex: ['text[]', ''], bigint: ['numeric[]', ''], int: ['int8[]', ''], bool: ['boolean[]', ''], json: ['text[]', '::jsonb'] }
@@ -127,6 +127,7 @@ export class Store<S extends Schema = Schema> {
   private ops: ((q: Transaction<Internal>) => Promise<void>)[] = []
   private metaWrites = new Map<string, string>()
   private hashWrites = new Map<bigint, string>()
+  private pendingCachedTo?: bigint
 
   private constructor(base: Kysely<any>, dialect: 'sqlite' | 'postgres', readonly schema: S, id: string, opts: StoreOptions) {
     this.base = base
@@ -145,7 +146,7 @@ export class Store<S extends Schema = Schema> {
 
   /** Open the database, create shared tables, and claim an instance (table set) for this build. */
   static async open<S extends Schema>(database: string, schema: S, opts: StoreOptions): Promise<Store<S>> {
-    if (!/^[a-z0-9]+$/.test(opts.buildHash)) throw new Error(`invalid build hash ${opts.buildHash}`)
+    if (!/^[a-z0-9]{1,16}$/.test(opts.buildHash)) throw new Error(`invalid build hash ${opts.buildHash}`)
     for (const [name, def] of Object.entries(schema)) {
       if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(name) || name.includes('__')) throw new Error(`invalid table name ${name}`)
       // Physical names are `<table>__<instance>` (+ `_pk`) and must stay under Postgres's 63-byte limit.
@@ -339,9 +340,16 @@ export class Store<S extends Schema = Schema> {
     return v === undefined ? undefined : BigInt(v)
   }
   /** Buffered in the open unit of work if it belongs to `chainId`, else written now. */
-  private chainMeta(chainId: number, key: string, value: string) {
+  private async chainMeta(chainId: number, key: string, value: string) {
     if (this.unitChain?.chainId === chainId) return void this.metaWrites.set(key, value)
-    return this.setMeta(key, value)
+    await this.fenced((q) => q.insertInto('_meta').values({ key, value }).onConflict((oc) => oc.column('key').doUpdateSet({ value })).execute())
+  }
+  /** A standalone write to this instance's state, in a transaction that checks the lease first. */
+  private async fenced(fn: (q: Transaction<Internal>) => Promise<unknown>) {
+    await this.k.transaction().execute(async (q) => {
+      await this.assertLease(q)
+      await fn(q)
+    })
   }
   setCursor(chainId: number, n: bigint) {
     return this.chainMeta(chainId, `cursor:${this.id}:${chainId}`, String(n))
@@ -351,7 +359,9 @@ export class Store<S extends Schema = Schema> {
     return this.cachedTo.get(chainId)
   }
   setCachedTo(chainId: number, n: bigint) {
-    this.cachedTo.set(chainId, n)
+    // Inside a unit the in-memory value (the reorg floor) moves only once the unit commits.
+    if (this.unitChain?.chainId === chainId) this.pendingCachedTo = n
+    else this.cachedTo.set(chainId, n)
     return this.chainMeta(chainId, `cached_to:${this.id}:${chainId}`, String(n))
   }
 
@@ -381,6 +391,7 @@ export class Store<S extends Schema = Schema> {
       this.rollback()
       throw e
     }
+    if (this.pendingCachedTo !== undefined) this.cachedTo.set(u.chainId, this.pendingCachedTo)
     this.resetUnit()
     if (this.cacheRows > this.maxCacheRows) this.evict()
   }
@@ -399,6 +410,7 @@ export class Store<S extends Schema = Schema> {
     this.ops = []
     this.metaWrites.clear()
     this.hashWrites.clear()
+    this.pendingCachedTo = undefined
   }
   private evict() {
     this.cache.clear()
@@ -642,7 +654,7 @@ export class Store<S extends Schema = Schema> {
   }
   async putBlockHash(chainId: number, n: bigint, hash: string) {
     if (this.unitChain?.chainId === chainId) return void this.hashWrites.set(n, hash)
-    await this.k.insertInto('_blocks').values({ build: this.id, chain_id: chainId, number: Number(n), hash }).onConflict((oc) => oc.columns(['build', 'chain_id', 'number']).doUpdateSet({ hash })).execute()
+    await this.fenced((q) => q.insertInto('_blocks').values({ build: this.id, chain_id: chainId, number: Number(n), hash }).onConflict((oc) => oc.columns(['build', 'chain_id', 'number']).doUpdateSet({ hash })).execute())
   }
   async getBlockHash(chainId: number, n: bigint): Promise<string | undefined> {
     return (await this.k.selectFrom('_blocks').select('hash').where('build', '=', this.id).where('chain_id', '=', chainId).where('number', '=', Number(n)).executeTakeFirst())?.hash
@@ -669,7 +681,7 @@ export class Store<S extends Schema = Schema> {
    * Move this instance's pending logs for `chainId` up to `upTo` (now finalized) into
    * the shared cache and extend coverage over (cachedTo, upTo].
    */
-  async promote(chainId: number, upTo: bigint, filters: CoverageFilter[]) {
+  async promote(chainId: number, upTo: bigint, filters: CoverageFilter[], anchorHash?: string) {
     const from = this.cachedTo.get(chainId)
     if (from !== undefined && upTo <= from) return
     const cols = sql.join(LOG_COLS.map((c) => sql.ref(c)))
@@ -678,6 +690,10 @@ export class Store<S extends Schema = Schema> {
       await sql`INSERT INTO ${this.viewRef('_logs')} (${cols}) SELECT ${cols} FROM ${this.viewRef('_pending_logs')} WHERE build = ${this.id} AND chain_id = ${chainId} AND block <= ${Number(upTo)} ON CONFLICT DO NOTHING`.execute(q)
       await q.deleteFrom('_pending_logs').where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '<=', Number(upTo)).execute()
       if (from !== undefined) await this.coverOp(q, chainId, filters, from + 1n, upTo)
+      // Anchor a canonical checkpoint at the boundary, then prune what can no longer be reorged.
+      if (anchorHash) await q.insertInto('_blocks').values({ build: this.id, chain_id: chainId, number: Number(upTo), hash: anchorHash }).onConflict((oc) => oc.columns(['build', 'chain_id', 'number']).doUpdateSet({ hash: anchorHash })).execute()
+      await q.deleteFrom('_undo').where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '<=', Number(upTo)).execute()
+      await q.deleteFrom('_blocks').where('build', '=', this.id).where('chain_id', '=', chainId).where('number', '<', Number(upTo)).execute()
       const key = `cached_to:${this.id}:${chainId}`
       await q.insertInto('_meta').values({ key, value: String(upTo) }).onConflict((oc) => oc.column('key').doUpdateSet({ value: String(upTo) })).execute()
     })
@@ -712,7 +728,7 @@ export class Store<S extends Schema = Schema> {
   /** Buffered in the open unit of work if it belongs to `chainId` (so a failed chunk leaves no stray children). */
   async putChild(chainId: number, address: string, contract: string, block: bigint) {
     if (this.unitChain?.chainId === chainId) return void this.ops.push((q) => this.putChildNow(q, chainId, address, contract, block))
-    await this.putChildNow(this.k, chainId, address, contract, block)
+    await this.fenced((q) => this.putChildNow(q, chainId, address, contract, block))
   }
   private async putChildNow(q: Exec, chainId: number, address: string, contract: string, block: bigint) {
     await q.insertInto('_children').values({ build: this.id, chain_id: chainId, address: address.toLowerCase(), contract, block: Number(block) }).onConflict((oc) => oc.doNothing()).execute()
@@ -778,12 +794,13 @@ export class Store<S extends Schema = Schema> {
   async publish(): Promise<boolean> {
     let ok = false
     await this.k.transaction().execute(async (q) => {
-      await this.assertLease(q)
       if (this.dialect === 'postgres') {
-        // Don't queue behind long-running readers holding view locks; retried on the next head.
+        // Don't queue behind long-running readers holding view locks; retried later.
         await sql`SET LOCAL lock_timeout = '5s'`.execute(q)
+        // Advisory lock before the lease row lock: the same order as claiming an instance.
         await sql`SELECT pg_advisory_xact_lock(${lockKey(this.pgSchema)}::bigint)`.execute(q)
       }
+      await this.assertLease(q)
       const meta = async (k: string) => (await q.selectFrom('_meta').select('value').where('key', '=', k).executeTakeFirst())?.value
       const live = await meta('live_build')
       if (live === this.id) { ok = true; return }
