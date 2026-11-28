@@ -66,8 +66,11 @@ The schema drives the types end to end. Columns are `t.text()`, `t.hex()` (lower
   //    ^? { chainId: number; address: `0x${string}`; votes: bigint }[]
   ```
 
-  `IndexerPlugin` turns driver values into the schema's types: Postgres `numeric` strings and SQLite fixed-width text become `bigint`, int8 strings become `number`, 0/1 become `boolean`, and JSON text becomes objects. It decodes result columns whose name matches a column of a table in the query. Aliased expressions (`count(*) as n`) come back as the driver returns them.
-- **From a repo that can't import the schema:** `bun scripts/generate-types.ts path/to/schema.ts > db-types.ts` writes a standalone file. It contains the `DB` interface, a `columns` map and its own copy of `IndexerPlugin`, and its only import is `kysely`.
+  `IndexerPlugin` makes reads behave like the schema types:
+  - Results are decoded. Postgres `numeric` strings and SQLite fixed-width text become `bigint`, int8 strings become `number`, 0/1 become `boolean`, and SQLite JSON text becomes objects.
+  - Output columns are resolved through the query's table aliases and joins, so `select('i.amount as a')` is decoded too. Expressions such as `count(*) as n` come back as the driver returns them.
+  - On SQLite, pass `new IndexerPlugin(schema, { dialect: 'sqlite' })`. Comparisons against bigint columns, like `where('votes', '>', 10n)` or `in [...]`, are then encoded the way the values are stored. `indexer.db` and `createReader` set this for you.
+- **From a repo that can't import the schema:** `bun scripts/generate-types.ts path/to/schema.ts > db-types.ts` writes a standalone file. It contains the `DB` interface, a `columns` map and its own copy of `IndexerPlugin`, and its only import is `kysely`. Use it as `new Kysely<DB>({ dialect, plugins: [new IndexerPlugin(columns)] })`.
 
 Inside the indexer, the store is built on Kysely too, with dialects on Bun's built-in drivers (`bun:sqlite`, `Bun.SQL`). The only runtime dependency besides `viem` is `kysely`.
 
@@ -108,7 +111,8 @@ Writes don't hit the database one at a time:
 - **Several processes, one database.** This is what a zero-downtime deploy does.
   - Each process writes only its own tables, undo log, block hashes and factory children.
   - The shared caches (`_logs`, `_coverage`) only ever receive **finalized** data, so a reorg seen by one process never changes what another reads.
-  - Unfinalized logs wait in a per-process pending table and move to the shared cache once finalized.
+  - Unfinalized logs wait in a per-process pending table. They move to the shared cache once finalized, and only after the indexer has checked that the fork it indexed is still canonical. A reorg that happened while the process was down is reverted first.
+  - **Fencing.** Every write transaction checks that this process still owns its lease. A process that stalls past `leaseMs` while another one takes over its tables fails instead of writing (`/health` returns 503).
 - **Consistent reads.** `client.readContract` inside handlers is pinned to the event's **block hash** (EIP-1898), so a reorg can't mix state from two forks. Results are cached.
 - **Archive preflight.** These checks run for every endpoint of every chain, before indexing:
   - The chain id must match.
@@ -171,6 +175,8 @@ Railway setup for Postgres:
 - Bun only, because the indexer uses `bun:sqlite`, `Bun.SQL` and `Bun.serve`. The read side (`evm-indexer/schema` plus any Kysely dialect) also works in Node.
 - In SQLite, `bigint` columns are stored as fixed-width text so they sort correctly. In Postgres they're `numeric(78,0)`.
 - A database created by an earlier version of this library is rejected; start from a new database.
+- Table names are limited to 40 characters, so physical names stay within Postgres's 63-byte identifier limit.
+- `reindex()` only runs while every chain is stopped. For rebuilds while serving, bump `version` instead.
 - No GraphQL. Query the views with Kysely or SQL.
 - No traces or receipts (`includeTransactionReceipts`-style); events and `eth_call` only.
 - Handlers inside a chunk see their own buffered writes through `db.find`, but raw SQL against the database doesn't see unflushed writes.
