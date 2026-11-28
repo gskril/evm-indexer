@@ -727,7 +727,10 @@ class ChainSync {
         const endBefore = await this.header(t)
         const filter = this.filterFor(f, t)
         let logs = await this.getLogs(f, t, filter.addresses, filter.topics)
-        const blocks = [...new Set([f, t, ...logs.map((l) => BigInt(l.blockNumber))])]
+        // If finality falls inside this range, applyRange moves the cache boundary (the reorg floor)
+        // there: store its hash too, so a fork just above it still finds a canonical ancestor >= floor.
+        const fin = this.finalized > f && this.finalized < t ? [this.finalized] : []
+        const blocks = [...new Set([f, t, ...fin, ...logs.map((l) => BigInt(l.blockNumber))])]
         const hs = await this.rpc.batch<RawHeader>(blocks.map((b) => ({ method: 'eth_getBlockByNumber', params: [hex(b), false] })))
         const byNum = new Map<bigint, RawHeader>()
         hs.forEach((h, i) => { if (!(h instanceof RpcError) && h) byNum.set(blocks[i]!, h) })

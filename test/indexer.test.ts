@@ -612,3 +612,21 @@ test('generateTypes: table names that differ only in case/underscores do not col
   expect(src).toContain('  fooBar: {')
   expect(src.match(/^export interface /gm)?.length).toBe(1)
 })
+
+test('finality passing the cursor mid-catch-up anchors the new boundary: a reorg just above it is not "deeper than finalized"', async () => {
+  // Logs only in the backfilled range, so the catch-up range stores few hashes.
+  const c = chain(100, (i) => (i <= 40 && i % 3 === 0 ? [{ who: A, amount: BigInt(i) }] : []))
+  c.finalizedLag = 60 // finalized = 40 at start
+  let mined = false
+  // The chain moves 20 blocks during backfill, so the first head re-reads finality past the cursor (40 -> 60).
+  const ix = indexer(c, { initialBlockRange: 1000 }, () => { if (!mined) { mined = true; for (let i = 0; i < 20; i++) c.mine() } })
+  await ix.start()
+  await until(() => at(ix) === BigInt(c.head()) && ix.chain('local').finalized === 60n)
+  expect(ix.store.getCachedTo(c.chainId)).toBe(60n)
+  expect(await ix.store.getBlockHash(c.chainId, 60n)).toBe(c.blocks[60]!.hash)
+  // Fork at 71: above finality (60), below the catch-up range's end hash.
+  c.reorg(50, Array.from({ length: 51 }, (_, i) => [{ who: B, amount: BigInt(500 + i) }]))
+  await until(() => at(ix) === BigInt(c.head()) && metrics(ix).reorgs > 0)
+  expect(ix.status().chains.local.lastError).toBeNull()
+  expect(await state(ix)).toEqual(truth(c))
+})
