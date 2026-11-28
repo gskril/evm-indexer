@@ -142,10 +142,10 @@ export type HandlerContext<S extends Schema = Schema, Args = Record<string, any>
   db: Db<S>
   client: ReadClient
 }
-export type Handler<S extends Schema = Schema, Args = Record<string, any>, Name extends string = string> = (ctx: HandlerContext<S, Args, Name>) => void | Promise<void>
+export type Handler<S extends Schema = Schema, Args = Record<string, any>, Name extends string = string> = (ctx: HandlerContext<S, Args, Name>) => unknown
 export type SetupContext<S extends Schema = Schema> = { chain: { name: string; id: number }; db: Db<S>; block: bigint; client: ReadClient }
 /** Runs once per chain on a fresh instance, atomically, pinned to the block before that chain's start. */
-export type SetupFn<S extends Schema = Schema> = (ctx: SetupContext<S>) => void | Promise<void>
+export type SetupFn<S extends Schema = Schema> = (ctx: SetupContext<S>) => unknown
 
 export type Phase = 'starting' | 'replaying' | 'backfill' | 'catchup' | 'live' | 'stopped' | 'failed'
 export type ChainStatus = {
