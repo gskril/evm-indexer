@@ -8,20 +8,13 @@
  *   import { type Database, IndexerPlugin } from 'evm-indexer/schema'
  *   import { schema } from './indexer/schema'
  *
- *   const db = new Kysely<Database<typeof schema>>({ dialect, plugins: [new IndexerPlugin(schema)] })
+ *   const db = new Kysely<Database<typeof schema>>({ dialect, plugins: [new IndexerPlugin(schema)] }) // { dialect: 'sqlite' } for SQLite
  *   const top = await db.selectFrom('account').selectAll().orderBy('votes', 'desc').limit(10).execute()
  *   //    ^? { address: `0x${string}`; delegate: `0x${string}` | null; votes: bigint }[]
  */
-import type {
-  KyselyPlugin,
-  PluginTransformQueryArgs,
-  PluginTransformResultArgs,
-  QueryResult,
-  RootOperationNode,
-  UnknownRow,
-} from 'kysely'
+import type { ColumnKind } from './plugin.ts'
 
-export type ColumnKind = 'text' | 'hex' | 'bigint' | 'int' | 'bool' | 'json'
+export type { ColumnKind }
 type Hex = `0x${string}`
 
 /** A column definition. `T` is the JS type, `N` whether it is NOT NULL, `P` whether it is (part of) the primary key. */
@@ -115,150 +108,7 @@ export type Patch<Tb> = Simplify<{ [K in Exclude<keyof ColumnsOf<Tb>, PkOf<Tb>>]
 /** Kysely database type for the public views. */
 export type Database<S extends Schema> = { [T in keyof S]: Row<S[T]> }
 
-// ---------------------------------------------------------------- value codecs
+// ---------------------------------------------------------------- codecs & read-side plugin
 
-// SQLite keeps bigint columns as fixed-width text so ORDER BY / comparisons work (INTEGER is 64-bit).
-export const BIG_WIDTH = 80
-const BIG_MOD = 10n ** BigInt(BIG_WIDTH)
-export function encodeSqliteBigint(v: bigint): string {
-  return v < 0n ? '-' + (BIG_MOD + v).toString().padStart(BIG_WIDTH, '0') : v.toString().padStart(BIG_WIDTH, '0')
-}
-/** Decode a bigint column value from either backend (Postgres numeric string, or SQLite fixed-width text). */
-export function decodeBigint(v: unknown): bigint {
-  if (typeof v === 'bigint') return v
-  if (typeof v === 'number') return BigInt(v)
-  const s = String(v)
-  if (s.length === BIG_WIDTH + 1 && s.startsWith('-')) return BigInt(s.slice(1)) - BIG_MOD
-  return BigInt(s)
-}
+export { BIG_WIDTH, decodeBigint, decodeValue, encodeSqliteBigint, IndexerPlugin, type Dialect } from './plugin.ts'
 export const jsonReplacer = (_: string, v: unknown) => (typeof v === 'bigint' ? v.toString() : v)
-
-/** Decode a value read from either backend into its JS type. */
-export function decodeValue(kind: ColumnKind, v: unknown): unknown {
-  if (v === null || v === undefined) return null
-  switch (kind) {
-    case 'bigint': return decodeBigint(v)
-    case 'int': return Number(v)
-    case 'bool': return v === true || v === 1 || v === '1' || v === 't' || v === 'true'
-    case 'json': return typeof v === 'string' ? JSON.parse(v) : v
-    default: return v
-  }
-}
-
-// ---------------------------------------------------------------- read-side Kysely plugin
-
-type KindMap = Record<string, Record<string, ColumnKind>>
-const kindMap = (schema: Schema | KindMap): KindMap =>
-  Object.fromEntries(Object.entries(schema).map(([t, def]) => [t, def instanceof Table ? Object.fromEntries(Object.entries((def as Table).columns).map(([c, col]) => [c, col.kind])) : def]))
-
-function collectTables(node: unknown, out: Set<string>, seen = new Set<unknown>()) {
-  if (!node || typeof node !== 'object' || seen.has(node)) return
-  seen.add(node)
-  const n = node as any
-  if (n.kind === 'TableNode') {
-    const name: string | undefined = n.table?.identifier?.name
-    if (name) out.add(name.replace(/__[a-z0-9]+$/, '')) // physical tables are `<table>__<instance>`
-  }
-  for (const v of Object.values(n)) {
-    if (Array.isArray(v)) for (const x of v) collectTables(x, out, seen)
-    else if (v && typeof v === 'object') collectTables(v, out, seen)
-  }
-}
-
-/**
- * Decodes result columns into their schema types (numeric/text → bigint, int8 → number,
- * 0/1 → boolean, JSON text → object). A result column is decoded when its name matches
- * a column of a table referenced by the query and all such columns agree on the type;
- * aliased expressions (`count(*) as n`) are returned as the driver gives them.
- */
-export class IndexerPlugin implements KyselyPlugin {
-  private kinds: KindMap
-  private tables = new WeakMap<object, Set<string>>()
-  /** Accepts the schema, or the `columns` map from a generated types file. */
-  constructor(schema: Schema | KindMap) {
-    this.kinds = kindMap(schema)
-  }
-  transformQuery(args: PluginTransformQueryArgs): RootOperationNode {
-    const names = new Set<string>()
-    collectTables(args.node, names)
-    this.tables.set(args.queryId, names)
-    return args.node
-  }
-  async transformResult(args: PluginTransformResultArgs): Promise<QueryResult<UnknownRow>> {
-    const names = this.tables.get(args.queryId)
-    if (!names || args.result.rows.length === 0) return args.result
-    const byColumn = new Map<string, ColumnKind | null>()
-    for (const t of names) {
-      for (const [c, k] of Object.entries(this.kinds[t] ?? {})) {
-        const prev = byColumn.get(c)
-        byColumn.set(c, prev === undefined || prev === k ? k : null)
-      }
-    }
-    const rows = args.result.rows.map((r) => {
-      const out: UnknownRow = {}
-      for (const [c, v] of Object.entries(r)) {
-        const k = byColumn.get(c)
-        out[c] = k ? decodeValue(k, v) : v
-      }
-      return out
-    })
-    return { ...args.result, rows }
-  }
-}
-
-// ---------------------------------------------------------------- type generation
-
-const TS_TYPE: Record<ColumnKind, string> = { text: 'string', hex: '`0x${string}`', bigint: 'bigint', int: 'number', bool: 'boolean', json: 'unknown' }
-const pascal = (s: string) => s.replace(/(^|_)([a-z0-9])/gi, (_, __, c: string) => c.toUpperCase())
-
-/**
- * Generate a standalone TypeScript file with the Kysely `DB` interface for the public
- * views, a `columns` map and a copy of the result-decoding plugin. Its only import is
- * `kysely`, so a consumer in another repo needs neither this library nor the schema.
- */
-export function generateTypes(schema: Schema): string {
-  const lines = ['// Generated by evm-indexer from the indexer schema. Do not edit by hand.', "import type { KyselyPlugin, PluginTransformQueryArgs, PluginTransformResultArgs, QueryResult, RootOperationNode, UnknownRow } from 'kysely'", '']
-  const columns: KindMap = {}
-  for (const [name, def] of Object.entries(schema)) {
-    columns[name] = {}
-    lines.push(`export interface ${pascal(name)} {`)
-    for (const [c, col] of Object.entries(def.columns)) {
-      columns[name]![c] = col.kind
-      lines.push(`  ${/^[A-Za-z_$][\w$]*$/.test(c) ? c : JSON.stringify(c)}: ${TS_TYPE[col.kind as ColumnKind]}${col.isNotNull ? '' : ' | null'}`)
-    }
-    lines.push('}', '')
-  }
-  lines.push('export interface DB {')
-  for (const name of Object.keys(schema)) lines.push(`  ${name}: ${pascal(name)}`)
-  lines.push('}', '')
-  lines.push(`export const columns = ${JSON.stringify(columns, null, 2)} as const`, '')
-  lines.push(
-    '/** Decodes bigint/int/bool/json columns from either backend. Usage: new Kysely<DB>({ dialect, plugins: [new IndexerPlugin()] }) */',
-    `export class IndexerPlugin implements KyselyPlugin {
-  private tables = new WeakMap<object, Set<string>>()
-  transformQuery(args: PluginTransformQueryArgs): RootOperationNode {
-    const names = new Set<string>()
-    const walk = (n: any, seen: Set<unknown>) => {
-      if (!n || typeof n !== 'object' || seen.has(n)) return
-      seen.add(n)
-      if (n.kind === 'TableNode' && n.table?.identifier?.name) names.add(String(n.table.identifier.name).replace(/__[a-z0-9]+$/, ''))
-      for (const v of Object.values(n)) Array.isArray(v) ? v.forEach((x) => walk(x, seen)) : walk(v, seen)
-    }
-    walk(args.node, new Set())
-    this.tables.set(args.queryId, names)
-    return args.node
-  }
-  async transformResult(args: PluginTransformResultArgs): Promise<QueryResult<UnknownRow>> {
-    const names = this.tables.get(args.queryId)
-    if (!names || args.result.rows.length === 0) return args.result
-    const kinds = new Map<string, string | null>()
-    for (const t of names) for (const [c, k] of Object.entries((columns as Record<string, Record<string, string>>)[t] ?? {})) kinds.set(c, kinds.get(c) === undefined || kinds.get(c) === k ? k : null)
-    const big = (v: unknown) => { const s = String(v); return s.length === ${BIG_WIDTH + 1} && s.startsWith('-') ? BigInt(s.slice(1)) - 10n ** ${BIG_WIDTH}n : BigInt(s) }
-    const dec = (k: string, v: unknown) => v === null || v === undefined ? null : k === 'bigint' ? big(v) : k === 'int' ? Number(v) : k === 'bool' ? v === true || v === 1 || v === '1' || v === 't' : k === 'json' && typeof v === 'string' ? JSON.parse(v) : v
-    return { ...args.result, rows: args.result.rows.map((r) => Object.fromEntries(Object.entries(r).map(([c, v]) => { const k = kinds.get(c); return [c, k ? dec(k, v) : v] }))) }
-  }
-}`,
-    '',
-  )
-  return lines.join('\n')
-}

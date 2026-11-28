@@ -217,7 +217,10 @@ test('relative startBlock + setup seeds state atomically and is persisted', asyn
   })
   await ix.start()
   expect(seededAt).toBe(89n) // head 100 - 10, minus one
-  expect(await ix.store.getMeta(`start:${c.chainId}:Counter`)).toBe('90')
+  expect(await ix.store.getMeta(`start:${c.chainId}:Counter:-10`)).toBe('90')
+  // reindex rebuilds from the cache and re-runs setup, so the seeded row survives
+  await ix.reindex()
+  expect(await ix.store.find('totals', { who: '0x00000000000000000000000000000000000000ff' })).toBeDefined()
   const fromBlock90 = c.blocks.slice(90).reduce((n, b) => n + b.logs.length, 0)
   expect((await state(ix)).incs).toBe(fromBlock90)
 })
@@ -331,6 +334,10 @@ test('build id changes with handler source, schema and version; stable otherwise
   expect(mk({}, ({ db, event }) => db.upsert('t', { id: event.id }))).not.toBe(base)
   expect(mk({ version: '2' }, ({ db, event }) => db.insert('t', { id: event.id }))).not.toBe(base)
   expect(mk({ schema: { t: table({ id: t.text().primaryKey(), x: t.int() }) } }, ({ db, event }) => db.insert('t', { id: event.id }))).not.toBe(base)
+  // finality policy and the event ABI change what gets indexed, so they change the id too
+  expect(mk({ chains: { local: { id: 1, rpc: c.url, finality: { confirmations: 10 } } } }, ({ db, event }) => db.insert('t', { id: event.id }))).not.toBe(base)
+  const otherAbi = [{ type: 'event', name: 'Inc', inputs: [{ name: 'who', type: 'address', indexed: false }, { name: 'amount', type: 'uint256', indexed: false }] }] as const
+  expect(mk({ contracts: { Counter: { abi: otherAbi, chain: 'local', address: COUNTER, startBlock: 0 } } }, ({ db, event }) => db.insert('t', { id: event.id }))).not.toBe(base)
 })
 
 // ---------------------------------------------------------------- several processes, one database
@@ -499,12 +506,109 @@ test('typed reader decodes bigint/bool/json/int columns on both backends, from a
 
 test('generateTypes emits a standalone Kysely DB interface', () => {
   const src = generateTypes({ ...schema, extra: table({ id: t.int().primaryKey(), data: t.json(), on: t.bool() }) })
-  expect(src).toContain('export interface Totals {')
-  expect(src).toContain('  total: bigint')
-  expect(src).toContain('  who: `0x${string}`')
-  expect(src).toContain('  data: unknown | null')
+  expect(src).toContain('  totals: {')
+  expect(src).toContain('    total: bigint')
+  expect(src).toContain('    who: `0x${string}`')
+  expect(src).toContain('    data: unknown | null')
   expect(src).toContain('export interface DB {')
   expect(src).toContain('export class IndexerPlugin')
   const file = join(mkdtempSync(join(tmpdir(), 'evmidx-types-')), 'db.ts')
   writeFileSync(file, src)
+})
+
+// ---------------------------------------------------------------- review regressions
+
+test('restart after the indexed unfinalized fork was replaced: reverted before anything reaches the shared cache', async () => {
+  const c = chain(30, every3)
+  c.finalizedLag = 10
+  const db = sharedDb()
+  const ix1 = indexer(c, db)
+  await ix1.start()
+  c.mine([{ who: A, amount: 111n }])
+  await until(() => at(ix1) === BigInt(c.head()))
+  await ix1.close()
+  // While it was down: the block with 111 is replaced, and finality moves past it.
+  c.reorg(1, [[{ who: B, amount: 222n }]])
+  for (let i = 0; i < 12; i++) c.mine()
+  const ix2 = indexer(c, db)
+  await ix2.start()
+  await until(() => at(ix2) === BigInt(c.head()))
+  expect(await state(ix2)).toEqual(truth(c))
+  expect(metrics(ix2).reorgs).toBe(1)
+  const orphan = await countInternal(ix2, '_logs', `block = 31`)
+  expect(orphan).toBe(1)
+  const { sql } = await import('kysely')
+  const r = await sql<{ h: string }>`SELECT block_hash AS h FROM ${ix2.store.viewRef('_logs')} WHERE block = 31`.execute(ix2.store.k)
+  expect(r.rows[0]!.h).toBe(c.blocks[31]!.hash)
+})
+
+test('stopAtBlock above finality stops at that block while following the tip', async () => {
+  const c = chain(10, every3)
+  c.finalizedLag = 5
+  const ix = indexer(c, { stopAtBlock: 8 })
+  await ix.start()
+  await until(() => ix.status().ready)
+  for (let i = 0; i < 3; i++) { c.mine([{ who: A, amount: 1n }]); await Bun.sleep(40) }
+  await Bun.sleep(200)
+  expect(at(ix)).toBe(8n)
+  expect(ix.status()).toMatchObject({ phase: 'stopped', ready: true })
+})
+
+test('a process whose lease was taken over stops writing (fencing)', async () => {
+  const c = chain(20, every3)
+  c.finalizedLag = 5
+  const ix = indexer(c, sharedDb())
+  await ix.start()
+  await until(() => ix.status().ready)
+  await ix.store.k.updateTable('_builds').set({ owner: 'someone-else' }).where('id', '=', ix.store.id).execute()
+  c.mine([{ who: A, amount: 1n }])
+  await until(() => ix.status().phase === 'failed')
+  expect(ix.status().lastError).toContain('taken over')
+  expect((await get(ix, '/health')).status).toBe(503)
+})
+
+test('table names that would exceed Postgres identifier limits are rejected', async () => {
+  const c = chain(1)
+  const long = { ['x'.repeat(41)]: table({ id: t.text().primaryKey() }) }
+  const ix = createIndexer({ chains: { local: { id: c.chainId, rpc: c.url } }, ...freshDb(), log: () => {}, schema: long, contracts: { Counter: { abi: counterAbi, chain: 'local', address: COUNTER, startBlock: 0 } } })
+  indexers.push(ix)
+  await expect(ix.start()).rejects.toThrow('longer than 40')
+})
+
+test('typed reader: bigint predicates, aliases, json strings; find() results are copies', async () => {
+  const c = chain(12, every3)
+  c.finalizedLag = 0
+  const s2 = {
+    item: table({ id: t.text().primaryKey(), amount: t.bigint().notNull(), label: t.json<string>(), tags: t.json<string[]>().notNull() }),
+    other: table({ id: t.text().primaryKey(), amount: t.int().notNull() }),
+  }
+  const ix = createIndexer({ chains: { local: { id: c.chainId, rpc: c.url, stopAtBlock: 12 } }, ...freshDb(), log: () => {}, schema: s2, contracts: { Counter: { abi: counterAbi, chain: 'local', address: COUNTER, startBlock: 0 } } })
+  let mutated: unknown
+  ix.on('Counter:Inc', async ({ event, db }) => {
+    await db.insert('item', { id: event.id, amount: event.args.amount * 10n ** 25n, label: 'hello', tags: ['a'] })
+    await db.insert('other', { id: event.id, amount: Number(event.args.amount) })
+    const row = (await db.find('item', { id: event.id }))!
+    row.tags.push('mutated')
+    mutated = (await db.find('item', { id: event.id }))!.tags
+  })
+  indexers.push(ix)
+  await ix.start()
+  expect(mutated).toEqual(['a'])
+  const big = 9n * 10n ** 25n
+  const eq = await ix.db.selectFrom('item').select(['id', 'amount', 'label']).where('amount', '=', big).execute()
+  expect(eq.map((r) => r.amount)).toEqual([big])
+  expect(eq[0]!.label).toBe('hello')
+  const inList = await ix.db.selectFrom('item').select('amount').where('amount', 'in', [3n * 10n ** 25n, big]).orderBy('amount').execute()
+  expect(inList.map((r) => r.amount)).toEqual([3n * 10n ** 25n, big])
+  const gt = await ix.db.selectFrom('item').select('amount').where('amount', '>', 6n * 10n ** 25n).execute()
+  expect(gt.length).toBe(2)
+  const aliased = await ix.db.selectFrom('item as i').innerJoin('other as o', 'o.id', 'i.id').select(['i.amount as a', 'o.amount as b']).where('i.amount', '=', big).executeTakeFirstOrThrow()
+  expect(aliased).toEqual({ a: big, b: 9 })
+})
+
+test('generateTypes: table names that differ only in case/underscores do not collide', () => {
+  const src = generateTypes({ foo_bar: table({ id: t.text().primaryKey() }), fooBar: table({ id: t.int().primaryKey() }), d_b: table({ id: t.text().primaryKey() }) })
+  expect(src).toContain('  foo_bar: {')
+  expect(src).toContain('  fooBar: {')
+  expect(src.match(/^export interface /gm)?.length).toBe(1)
 })

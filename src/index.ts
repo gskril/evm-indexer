@@ -18,6 +18,7 @@ export {
 } from './indexer.ts'
 export { Store, type Db } from './store.ts'
 export * from './schema.ts'
+export { generateTypes } from './codegen.ts'
 export { BunPostgresDialect, BunSqliteDialect } from './dialects.ts'
 export { createReader } from './reader.ts'
 export { preflight, PreflightError } from './preflight.ts'

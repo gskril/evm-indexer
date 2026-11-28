@@ -11,7 +11,7 @@ export function createReader<S extends Schema>(schema: S, opts: { database: stri
   const pg = isPostgresUrl(opts.database)
   const db = new Kysely<Database<S>>({
     dialect: pg ? new BunPostgresDialect(opts.database, { max: opts.max }) : new BunSqliteDialect(opts.database),
-    plugins: [new IndexerPlugin(schema)],
+    plugins: [new IndexerPlugin(schema, { dialect: pg ? 'postgres' : 'sqlite' })],
   })
   return pg && opts.databaseSchema ? db.withSchema(opts.databaseSchema) : db
 }

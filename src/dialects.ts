@@ -130,8 +130,15 @@ class BunPgConnection implements DatabaseConnection {
     return { rows, numAffectedRows: affected === undefined || affected === null ? undefined : BigInt(affected) }
   }
   async begin() {
-    this.reserved = await this.pool.reserve()
-    await this.reserved.unsafe('BEGIN')
+    const r = await this.pool.reserve()
+    try {
+      await r.unsafe('BEGIN')
+    } catch (e) {
+      // Kysely won't call rollback for a transaction that never started; give the connection back.
+      r.release()
+      throw e
+    }
+    this.reserved = r
   }
   async end(sql: 'COMMIT' | 'ROLLBACK') {
     const r = this.reserved

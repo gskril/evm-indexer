@@ -70,7 +70,7 @@ type Num = ColumnType<number | string, number, number>
 type LogTable = { chain_id: Num; block: Num; log_index: Num; block_hash: string; ts: Num; tx_hash: string; address: string; topics: string; data: string }
 type Internal = {
   _meta: { key: string; value: string }
-  _builds: { id: string; hash: string; created_at: Num; started_at: Num; heartbeat_at: Num; tables: string }
+  _builds: { id: string; hash: string; owner: string; created_at: Num; started_at: Num; heartbeat_at: Num; tables: string }
   _undo: { seq: Generated<number>; build: string; chain_id: Num; block: Num; tbl: string; pk: string; prev: string | null }
   _blocks: { build: string; chain_id: Num; number: Num; hash: string }
   _logs: LogTable
@@ -96,6 +96,10 @@ export class Store<S extends Schema = Schema> {
   readonly k: Kysely<Internal>
   readonly dialect: 'sqlite' | 'postgres'
   readonly id: string
+  /** Lease token: identifies this process as the holder of the instance's tables. */
+  readonly owner = crypto.randomUUID()
+  /** Set when another process has taken over this instance's tables; every write then fails. */
+  leaseLost = false
   /** Block currently being processed; undo entries are recorded when it is above the unit's finalized block. */
   currentBlock = 0n
   private base: Kysely<any>
@@ -144,6 +148,8 @@ export class Store<S extends Schema = Schema> {
     if (!/^[a-z0-9]+$/.test(opts.buildHash)) throw new Error(`invalid build hash ${opts.buildHash}`)
     for (const [name, def] of Object.entries(schema)) {
       if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(name) || name.includes('__')) throw new Error(`invalid table name ${name}`)
+      // Physical names are `<table>__<instance>` (+ `_pk`) and must stay under Postgres's 63-byte limit.
+      if (name.length > 40) throw new Error(`table name ${name} is longer than 40 characters`)
       for (const c of Object.keys(def.columns)) if (!IDENT.test(c)) throw new Error(`invalid column name ${name}.${c}`)
     }
     const pgSchema = opts.pgSchema ?? 'public'
@@ -187,8 +193,8 @@ export class Store<S extends Schema = Schema> {
         const tables = JSON.stringify(Object.keys(schema))
         await q
           .insertInto('_builds')
-          .values({ id, hash: opts.buildHash, created_at: now, started_at: now, heartbeat_at: now, tables })
-          .onConflict((oc) => oc.column('id').doUpdateSet({ started_at: now, heartbeat_at: now, tables }))
+          .values({ id, hash: opts.buildHash, owner: store.owner, created_at: now, started_at: now, heartbeat_at: now, tables })
+          .onConflict((oc) => oc.column('id').doUpdateSet({ owner: store.owner, started_at: now, heartbeat_at: now, tables }))
           .execute()
         await store.createTables(raw)
         for (const t of Object.keys(schema)) {
@@ -229,7 +235,11 @@ export class Store<S extends Schema = Schema> {
 
   private async beat() {
     try {
-      await this.k.updateTable('_builds').set({ heartbeat_at: Date.now() }).where('id', '=', this.id).execute()
+      const r = await this.k.updateTable('_builds').set({ heartbeat_at: Date.now() }).where('id', '=', this.id).where('owner', '=', this.owner).executeTakeFirst()
+      if (r.numUpdatedRows === 0n && !this.leaseLost) {
+        this.leaseLost = true
+        this.log(`lost the lease on instance ${this.id}: another process took over its tables`)
+      }
       this._liveBuild = (await this.k.selectFrom('_meta').select('value').where('key', '=', 'live_build').executeTakeFirst())?.value
     } catch (e) {
       this.log(`heartbeat failed: ${(e as Error).message}`)
@@ -240,11 +250,26 @@ export class Store<S extends Schema = Schema> {
   async release() {
     clearInterval(this.heartbeat)
     this.heartbeat = undefined
-    await this.k.updateTable('_builds').set({ heartbeat_at: 0 }).where('id', '=', this.id).execute().catch(() => {})
+    await this.k.updateTable('_builds').set({ heartbeat_at: 0 }).where('id', '=', this.id).where('owner', '=', this.owner).execute().catch(() => {})
   }
   async close() {
     await this.release()
     await this.base.destroy()
+  }
+
+  /**
+   * Fencing: inside a write transaction, confirm this process still holds the lease (a process
+   * that stalled past `leaseMs` may have been replaced). Row-locked on Postgres, so a takeover
+   * can't commit in between.
+   */
+  private async assertLease(q: Transaction<Internal>) {
+    let sel = q.selectFrom('_builds').select('owner').where('id', '=', this.id)
+    if (this.dialect === 'postgres') sel = sel.forUpdate()
+    const r = await sel.executeTakeFirst()
+    if (r?.owner !== this.owner) {
+      this.leaseLost = true
+      throw new LeaseLostError(`instance ${this.id} was taken over by another process; refusing to write`)
+    }
   }
 
   // ---------- names ----------
@@ -265,15 +290,23 @@ export class Store<S extends Schema = Schema> {
   }
   /** Typed, read-only query builder over the public views (what an API would query). */
   get reader(): Kysely<Database<S>> {
-    return (this._reader ??= (this.dialect === 'postgres' ? this.base.withSchema(this.pgSchema) : this.base).withPlugin(new IndexerPlugin(this.schema)) as Kysely<Database<S>>)
+    return (this._reader ??= (this.dialect === 'postgres' ? this.base.withSchema(this.pgSchema) : this.base).withPlugin(new IndexerPlugin(this.schema, { dialect: this.dialect })) as Kysely<Database<S>>)
   }
   /** Same, over this instance's own tables (tests, or before this instance is live). */
   get own(): Kysely<Database<S>> {
     const id = this.id
     const names = new Set(Object.keys(this.schema))
+    let aliases = new Set<string>()
+    const collectAliases = (n: any) => {
+      if (!n || typeof n !== 'object') return
+      if (n.kind === 'AliasNode' && n.node?.kind === 'TableNode') aliases.add(n.alias.name)
+      for (const v of Object.values(n)) if (v && typeof v === 'object') collectAliases(v)
+    }
     const rename = (n: any): any => {
       if (!n || typeof n !== 'object') return n
       if (Array.isArray(n)) return Object.freeze(n.map(rename))
+      // `t.col` where `t` is an alias declared in the query refers to the alias, not a table.
+      if (n.kind === 'ReferenceNode' && aliases.has(n.table?.table?.identifier?.name)) return n
       if (n.kind === 'TableNode' && names.has(n.table?.identifier?.name)) {
         return Object.freeze({ ...n, table: Object.freeze({ ...n.table, identifier: Object.freeze({ ...n.table.identifier, name: `${n.table.identifier.name}__${id}` }) }) })
       }
@@ -281,7 +314,14 @@ export class Store<S extends Schema = Schema> {
       for (const [k, v] of Object.entries(n)) out[k] = typeof v === 'object' ? rename(v) : v
       return Object.freeze(out)
     }
-    return this.reader.withPlugin({ transformQuery: (args) => rename(args.node), transformResult: async (args) => args.result }) as Kysely<Database<S>>
+    return this.reader.withPlugin({
+      transformQuery: (args) => {
+        aliases = new Set()
+        collectAliases(args.node)
+        return rename(args.node)
+      },
+      transformResult: async (args) => args.result,
+    }) as Kysely<Database<S>>
   }
   get liveBuild(): string | undefined {
     return this._liveBuild
@@ -291,17 +331,20 @@ export class Store<S extends Schema = Schema> {
   async getMeta(key: string): Promise<string | undefined> {
     return (await this.k.selectFrom('_meta').select('value').where('key', '=', key).executeTakeFirst())?.value
   }
-  /** Buffered in the current unit of work if one is open, else written immediately. */
   async setMeta(key: string, value: string) {
-    if (this.unitChain) return void this.metaWrites.set(key, value)
     await this.k.insertInto('_meta').values({ key, value }).onConflict((oc) => oc.column('key').doUpdateSet({ value })).execute()
   }
   async cursor(chainId: number): Promise<bigint | undefined> {
     const v = await this.getMeta(`cursor:${this.id}:${chainId}`)
     return v === undefined ? undefined : BigInt(v)
   }
+  /** Buffered in the open unit of work if it belongs to `chainId`, else written now. */
+  private chainMeta(chainId: number, key: string, value: string) {
+    if (this.unitChain?.chainId === chainId) return void this.metaWrites.set(key, value)
+    return this.setMeta(key, value)
+  }
   setCursor(chainId: number, n: bigint) {
-    return this.setMeta(`cursor:${this.id}:${chainId}`, String(n))
+    return this.chainMeta(chainId, `cursor:${this.id}:${chainId}`, String(n))
   }
   /** Highest block whose logs (for this instance's filters) are in the shared `_logs` cache. */
   getCachedTo(chainId: number) {
@@ -309,7 +352,7 @@ export class Store<S extends Schema = Schema> {
   }
   setCachedTo(chainId: number, n: bigint) {
     this.cachedTo.set(chainId, n)
-    return this.setMeta(`cached_to:${this.id}:${chainId}`, String(n))
+    return this.chainMeta(chainId, `cached_to:${this.id}:${chainId}`, String(n))
   }
 
   // ---------- unit of work ----------
@@ -323,6 +366,7 @@ export class Store<S extends Schema = Schema> {
     if (!u) throw new Error('no unit of work open')
     try {
       await this.k.transaction().execute(async (q) => {
+        await this.assertLease(q)
         await this.flushRows(q)
         if (this.undo.length) await this.bulkInsert(q, '_undo', ['build', 'chain_id', 'block', 'tbl', 'pk', 'prev'], ['text', 'int', 'int', 'text', 'text', 'text'], this.undo, sql``)
         if (this.logs.length) await this.bulkInsert(q, '_logs', [...LOG_COLS], LOG_KINDS, this.logs.map((l) => logValues(u.chainId, l)), sql`ON CONFLICT DO NOTHING`)
@@ -433,7 +477,7 @@ export class Store<S extends Schema = Schema> {
     const kinds = this.kinds[table]
     if (!kinds) throw new Error(`unknown table ${table}`)
     const out: AnyRow = {}
-    for (const [c, v] of Object.entries(row)) out[c] = kinds[c] ? decodeValue(kinds[c]!, v) : v
+    for (const [c, v] of Object.entries(row)) out[c] = kinds[c] ? decodeValue(kinds[c]!, v, this.dialect) : v
     return out as Row<S[T]>
   }
   /** Normalise a handler-supplied row to what reading it back would return. */
@@ -515,7 +559,7 @@ export class Store<S extends Schema = Schema> {
   async find<T extends keyof S & string>(table: T, key: Key<S[T]>): Promise<Row<S[T]> | undefined> {
     const k = this.keyOf(table, key as AnyRow)
     const row = await this.load(table, k.key, k.pk)
-    return row ? ({ ...row } as Row<S[T]>) : undefined
+    return row ? (structuredClone(row) as Row<S[T]>) : undefined
   }
   /** Insert a new row. Throws if the primary key exists (checked at flush when not cached). */
   async insert<T extends keyof S & string>(table: T, row: Insert<S[T]>): Promise<void> {
@@ -532,7 +576,7 @@ export class Store<S extends Schema = Schema> {
     const prev = await this.load(table, k.key, k.pk)
     let next: AnyRow
     if (prev) {
-      const patch = typeof update === 'function' ? update({ ...prev } as Row<S[T]>) : (update ?? row)
+      const patch = typeof update === 'function' ? update(structuredClone(prev) as Row<S[T]>) : (update ?? row)
       next = { ...prev, ...this.norm(table, patch as AnyRow), ...k.pk }
     } else next = this.full(table, this.norm(table, row as AnyRow))
     this.put(table, k.key, k.pk, prev, next, 'upsert')
@@ -542,7 +586,7 @@ export class Store<S extends Schema = Schema> {
     const k = this.keyOf(table, key as AnyRow)
     const prev = await this.load(table, k.key, k.pk)
     if (!prev) return false
-    const p = typeof patch === 'function' ? patch({ ...prev } as Row<S[T]>) : patch
+    const p = typeof patch === 'function' ? patch(structuredClone(prev) as Row<S[T]>) : patch
     this.put(table, k.key, k.pk, prev, { ...prev, ...this.norm(table, p as AnyRow), ...k.pk }, 'upsert')
     return true
   }
@@ -565,6 +609,7 @@ export class Store<S extends Schema = Schema> {
     const n = Number(block)
     let count = 0
     await this.k.transaction().execute(async (q) => {
+      await this.assertLease(q)
       const rows = await q.selectFrom('_undo').select(['tbl', 'pk', 'prev']).where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '>', n).orderBy('seq', 'desc').execute()
       count = rows.length
       for (const r of rows) {
@@ -596,10 +641,7 @@ export class Store<S extends Schema = Schema> {
     await this.k.deleteFrom('_blocks').where('build', '=', this.id).where('chain_id', '=', chainId).where('number', '<', f).execute()
   }
   async putBlockHash(chainId: number, n: bigint, hash: string) {
-    if (this.unitChain) {
-      if (this.unitChain.chainId !== chainId) throw new Error('block hash for another chain inside a unit of work')
-      return void this.hashWrites.set(n, hash)
-    }
+    if (this.unitChain?.chainId === chainId) return void this.hashWrites.set(n, hash)
     await this.k.insertInto('_blocks').values({ build: this.id, chain_id: chainId, number: Number(n), hash }).onConflict((oc) => oc.columns(['build', 'chain_id', 'number']).doUpdateSet({ hash })).execute()
   }
   async getBlockHash(chainId: number, n: bigint): Promise<string | undefined> {
@@ -632,6 +674,7 @@ export class Store<S extends Schema = Schema> {
     if (from !== undefined && upTo <= from) return
     const cols = sql.join(LOG_COLS.map((c) => sql.ref(c)))
     await this.k.transaction().execute(async (q) => {
+      await this.assertLease(q)
       await sql`INSERT INTO ${this.viewRef('_logs')} (${cols}) SELECT ${cols} FROM ${this.viewRef('_pending_logs')} WHERE build = ${this.id} AND chain_id = ${chainId} AND block <= ${Number(upTo)} ON CONFLICT DO NOTHING`.execute(q)
       await q.deleteFrom('_pending_logs').where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '<=', Number(upTo)).execute()
       if (from !== undefined) await this.coverOp(q, chainId, filters, from + 1n, upTo)
@@ -666,8 +709,13 @@ export class Store<S extends Schema = Schema> {
   async rpcCachePut(key: string, result: string) {
     await this.k.insertInto('_rpc_cache').values({ key, result }).onConflict((oc) => oc.doNothing()).execute()
   }
+  /** Buffered in the open unit of work if it belongs to `chainId` (so a failed chunk leaves no stray children). */
   async putChild(chainId: number, address: string, contract: string, block: bigint) {
-    await this.k.insertInto('_children').values({ build: this.id, chain_id: chainId, address: address.toLowerCase(), contract, block: Number(block) }).onConflict((oc) => oc.doNothing()).execute()
+    if (this.unitChain?.chainId === chainId) return void this.ops.push((q) => this.putChildNow(q, chainId, address, contract, block))
+    await this.putChildNow(this.k, chainId, address, contract, block)
+  }
+  private async putChildNow(q: Exec, chainId: number, address: string, contract: string, block: bigint) {
+    await q.insertInto('_children').values({ build: this.id, chain_id: chainId, address: address.toLowerCase(), contract, block: Number(block) }).onConflict((oc) => oc.doNothing()).execute()
   }
   async children(chainId: number): Promise<{ address: string; contract: string; block: bigint }[]> {
     return (await this.k.selectFrom('_children').select(['address', 'contract', 'block']).where('build', '=', this.id).where('chain_id', '=', chainId).execute()).map((r) => ({ address: r.address, contract: r.contract, block: BigInt(r.block) }))
@@ -685,7 +733,7 @@ export class Store<S extends Schema = Schema> {
   }
   /** Record (in the current unit, or now) that the log cache is complete for `filters` over [from, to]. */
   async extendCoverage(chainId: number, filters: CoverageFilter[], from: bigint, to: bigint) {
-    if (this.unitChain) return void this.ops.push((q) => this.coverOp(q, chainId, filters, from, to))
+    if (this.unitChain?.chainId === chainId) return void this.ops.push((q) => this.coverOp(q, chainId, filters, from, to))
     await this.k.transaction().execute((q) => this.coverOp(q, chainId, filters, from, to))
   }
   /**
@@ -730,7 +778,12 @@ export class Store<S extends Schema = Schema> {
   async publish(): Promise<boolean> {
     let ok = false
     await this.k.transaction().execute(async (q) => {
-      if (this.dialect === 'postgres') await sql`SELECT pg_advisory_xact_lock(${lockKey(this.pgSchema)}::bigint)`.execute(q)
+      await this.assertLease(q)
+      if (this.dialect === 'postgres') {
+        // Don't queue behind long-running readers holding view locks; retried on the next head.
+        await sql`SET LOCAL lock_timeout = '5s'`.execute(q)
+        await sql`SELECT pg_advisory_xact_lock(${lockKey(this.pgSchema)}::bigint)`.execute(q)
+      }
       const meta = async (k: string) => (await q.selectFrom('_meta').select('value').where('key', '=', k).executeTakeFirst())?.value
       const live = await meta('live_build')
       if (live === this.id) { ok = true; return }
@@ -777,6 +830,7 @@ export class Store<S extends Schema = Schema> {
   /** Empty this instance's tables and undo log (for reindex). */
   async truncate() {
     await this.k.transaction().execute(async (q) => {
+      await this.assertLease(q)
       for (const t of Object.keys(this.schema)) await sql`DELETE FROM ${this.tableRef(t)}`.execute(q)
       await q.deleteFrom('_undo').where('build', '=', this.id).execute()
     })
@@ -794,7 +848,7 @@ async function createShared(q: Transaction<Internal>, pg: boolean) {
   const big = 'bigint' as const
   await s.createTable('_meta').ifNotExists().addColumn('key', 'text', (c) => c.primaryKey()).addColumn('value', 'text', (c) => c.notNull()).execute()
   await s.createTable('_builds').ifNotExists()
-    .addColumn('id', 'text', (c) => c.primaryKey()).addColumn('hash', 'text', (c) => c.notNull())
+    .addColumn('id', 'text', (c) => c.primaryKey()).addColumn('hash', 'text', (c) => c.notNull()).addColumn('owner', 'text', (c) => c.notNull())
     .addColumn('created_at', big, (c) => c.notNull()).addColumn('started_at', big, (c) => c.notNull()).addColumn('heartbeat_at', big, (c) => c.notNull())
     .addColumn('tables', 'text', (c) => c.notNull()).execute()
   await s.createTable('_undo').ifNotExists()
@@ -825,6 +879,7 @@ async function createShared(q: Transaction<Internal>, pg: boolean) {
 function logValues(chainId: number, l: LogRow): unknown[] {
   return [chainId, Number(l.block), l.logIndex, l.blockHash, Number(l.ts), l.txHash, l.address, JSON.stringify(l.topics), l.data]
 }
+export class LeaseLostError extends Error {}
 function conflictError(table: string, e: unknown) {
   return new Error(`insert conflict on ${table}: ${(e as Error).message}`)
 }
