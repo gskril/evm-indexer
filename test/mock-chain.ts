@@ -36,7 +36,7 @@ export class MockChain {
   /** When true, ws accepts connections but never sends heads (to test the stale watchdog). */
   wsSilent = false
 
-  constructor(n: number, logsAt: (i: number) => MockLog[] = () => []) {
+  constructor(n: number, logsAt: (i: number) => MockLog[] = () => [], readonly chainId = 31337) {
     for (let i = 0; i <= n; i++) this.push(logsAt(i), 'a')
   }
 
@@ -90,7 +90,7 @@ export class MockChain {
   handle(method: string, params: any[]): any {
     this.calls[method] = (this.calls[method] ?? 0) + 1
     switch (method) {
-      case 'eth_chainId': return '0x7a69'
+      case 'eth_chainId': return toHex(this.chainId)
       case 'eth_blockNumber': return toHex(this.head())
       case 'eth_getCode': return '0x6000'
       case 'eth_getBlockByNumber': { const b = this.blockAt(params[0]); return b ? this.header(b, params[1]) : null }

@@ -1,10 +1,11 @@
 import { afterAll, afterEach, expect, test } from 'bun:test'
 import { SQL } from 'bun'
-import { createIndexer, PreflightError } from '../src/index.ts'
-import { COUNTER, COUNTER2, counterAbi, INC, MockChain, type MockLog } from './mock-chain.ts'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+
+import { createIndexer, createReader, generateTypes, PreflightError, t, table } from '../src/index.ts'
+import { COUNTER, COUNTER2, counterAbi, INC, MockChain, type MockLog } from './mock-chain.ts'
 
 const A = '0x00000000000000000000000000000000000000a1'
 const B = '0x00000000000000000000000000000000000000b2'
@@ -31,20 +32,33 @@ const sharedDb = () => {
 }
 const freshDb = () => (PG ? sharedDb() : { database: ':memory:' })
 
-function chain(n: number, logsAt?: (i: number) => MockLog[]) {
-  const c = new MockChain(n, logsAt).start()
+function chain(n: number, logsAt?: (i: number) => MockLog[], chainId?: number) {
+  const c = new MockChain(n, logsAt, chainId).start()
   chains.push(c)
   return c
 }
+
+const schema = {
+  totals: table({ who: t.hex().primaryKey(), total: t.bigint().notNull() }),
+  incs: table({ id: t.text().primaryKey(), who: t.hex().notNull(), amount: t.bigint().notNull(), block: t.bigint().notNull() }),
+}
+const CHAIN_KEYS = new Set(['ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'initialBlockRange', 'tipDistance', 'finality', 'useBloom'])
+function split(opts: Record<string, any>) {
+  const chainOpts: Record<string, any> = {}
+  const rest: Record<string, any> = {}
+  for (const [k, v] of Object.entries(opts)) (CHAIN_KEYS.has(k) ? chainOpts : rest)[k] = v
+  return { chainOpts, rest }
+}
+
 function indexer(c: MockChain, opts: Record<string, any> = {}, onInc?: (amount: bigint) => unknown) {
+  const { chainOpts, rest } = split(opts)
   const ix = createIndexer({
-    chainId: 31337, rpc: c.url, ...freshDb(), tipDistance: 3, pollingIntervalMs: 30, log: () => {},
-    schema: {
-      totals: { primaryKey: 'who', columns: { who: 'hex', total: 'bigint' } },
-      incs: { primaryKey: 'id', columns: { id: 'text', who: 'hex', amount: 'bigint', block: 'bigint' } },
-    },
-    contracts: { Counter: { abi: counterAbi, address: COUNTER, startBlock: 0 } },
-    ...opts,
+    chains: { local: { id: c.chainId, rpc: c.url, tipDistance: 3, pollingIntervalMs: 30, ...chainOpts } },
+    ...freshDb(),
+    log: () => {},
+    schema,
+    contracts: { Counter: { abi: counterAbi, chain: 'local', address: COUNTER, startBlock: 0 } },
+    ...rest,
   })
   ix.on('Counter:Inc', async ({ event, db }) => {
     await onInc?.(event.args.amount)
@@ -54,29 +68,32 @@ function indexer(c: MockChain, opts: Record<string, any> = {}, onInc?: (amount: 
   indexers.push(ix)
   return ix
 }
-/** This instance's own tables. */
-const state = (ix: any) => read(ix, (t: string) => ix.store.table(t))
+
+/** This instance's own tables, read through the typed Kysely builder. */
+const state = (ix: any) => read(ix.store.own)
 /** The public views (what an API would query). */
-const viewState = (ix: any) => read(ix, (t: string) => ix.store.view(t))
-async function read(ix: any, name: (t: string) => string) {
-  const rows = await ix.store.all(`SELECT * FROM ${name('totals')}`)
-  const totals = new Map<string, bigint>(rows.map((r: any) => { const d = ix.store.decode('totals', r); return [d.who, d.total] }))
-  const incs = Number((await ix.store.all(`SELECT count(*) AS c FROM ${name('incs')}`))[0].c)
+const viewState = (ix: any) => read(ix.db)
+async function read(db: any) {
+  const rows = await db.selectFrom('totals').selectAll().execute()
+  const totals = new Map<string, bigint>(rows.map((r: any) => [r.who, r.total]))
+  const incs = Number((await db.selectFrom('incs').select((eb: any) => eb.fn.countAll().as('c')).executeTakeFirst()).c)
   return { totals, incs }
 }
 const truth = (c: MockChain) => ({ totals: c.totals(), incs: c.blocks.reduce((n, b) => n + b.logs.filter((l) => (l.address ?? COUNTER) === COUNTER).length, 0) })
 async function until(cond: () => boolean, ms = 5000) {
-  const t = Date.now()
-  while (!cond()) { if (Date.now() - t > ms) throw new Error('timeout'); await Bun.sleep(10) }
+  const t0 = Date.now()
+  while (!cond()) { if (Date.now() - t0 > ms) throw new Error('timeout'); await Bun.sleep(10) }
 }
 const every3 = (i: number): MockLog[] => (i % 3 === 0 ? [{ who: i % 2 ? A : B, amount: BigInt(i) }] : [])
+const at = (ix: any) => ix.chain('local').cursor as bigint
+const metrics = (ix: any) => ix.chain('local').metrics
 
 test('backfill + tip matches chain', async () => {
   const c = chain(100, every3)
   const ix = indexer(c)
   await ix.start()
   for (let i = 0; i < 10; i++) c.mine([{ who: A, amount: 1n }])
-  await until(() => ix.currentBlock === BigInt(c.head()))
+  await until(() => at(ix) === BigInt(c.head()))
   expect(await state(ix)).toEqual(truth(c))
 })
 
@@ -86,11 +103,11 @@ test('tip reorg (depth 3) with different logs is fully reverted', async () => {
   const ix = indexer(c)
   await ix.start()
   for (let i = 0; i < 5; i++) c.mine([{ who: A, amount: 100n }])
-  await until(() => ix.currentBlock === BigInt(c.head()))
+  await until(() => at(ix) === BigInt(c.head()))
   c.reorg(3, [[{ who: B, amount: 7n }], [], [{ who: A, amount: 1n }, { who: B, amount: 2n }], []])
-  await until(() => ix.currentBlock === BigInt(c.head()) && ix.metrics.reorgs > 0)
+  await until(() => at(ix) === BigInt(c.head()) && metrics(ix).reorgs > 0)
   expect(await state(ix)).toEqual(truth(c))
-  expect(ix.metrics.reorgs).toBe(1)
+  expect(metrics(ix).reorgs).toBe(1)
 })
 
 test('deep reorg inside the verified catch-up range is reverted', async () => {
@@ -99,9 +116,9 @@ test('deep reorg inside the verified catch-up range is reverted', async () => {
   const ix = indexer(c, { tipDistance: 3 })
   await ix.start()
   c.mine()
-  await until(() => ix.currentBlock === BigInt(c.head()))
+  await until(() => at(ix) === BigInt(c.head()))
   c.reorg(30, Array.from({ length: 31 }, (_, i) => [{ who: A, amount: BigInt(1000 + i) }]))
-  await until(() => ix.currentBlock === BigInt(c.head()) && ix.metrics.reorgs > 0)
+  await until(() => at(ix) === BigInt(c.head()) && metrics(ix).reorgs > 0)
   expect(await state(ix)).toEqual(truth(c))
 })
 
@@ -110,11 +127,11 @@ test('same-height replacement head seen over websocket triggers reorg', async ()
   c.finalizedLag = 10
   const ix = indexer(c, { ws: c.wsUrl, pollingIntervalMs: 60_000 })
   await ix.start()
-  await until(() => ix.headMode === 'ws')
+  await until(() => ix.chain('local').headMode === 'ws')
   c.mine([{ who: A, amount: 5n }])
-  await until(() => ix.currentBlock === BigInt(c.head()))
+  await until(() => at(ix) === BigInt(c.head()))
   c.reorg(1, [[{ who: B, amount: 9n }]]) // same height, new hash
-  await until(() => ix.metrics.reorgs > 0 && ix.currentBlock === BigInt(c.head()))
+  await until(() => metrics(ix).reorgs > 0 && at(ix) === BigInt(c.head()))
   expect(await state(ix)).toEqual(truth(c))
 })
 
@@ -122,12 +139,12 @@ test('websocket drop falls back to http polling and keeps indexing', async () =>
   const c = chain(20)
   const ix = indexer(c, { ws: c.wsUrl, pollingIntervalMs: 30 })
   await ix.start()
-  await until(() => ix.headMode === 'ws')
+  await until(() => ix.chain('local').headMode === 'ws')
   c.closeSockets()
-  await until(() => ix.headMode === 'http')
+  await until(() => ix.chain('local').headMode === 'http')
   c.wsSilent = true // ws reconnects but delivers nothing; polling must carry on
   for (let i = 0; i < 5; i++) c.mine([{ who: A, amount: 1n }])
-  await until(() => ix.currentBlock === BigInt(c.head()))
+  await until(() => at(ix) === BigInt(c.head()))
   expect(await state(ix)).toEqual(truth(c))
 })
 
@@ -137,7 +154,7 @@ test('silent websocket is detected by the stale watchdog', async () => {
   const ix = indexer(c, { ws: c.wsUrl, pollingIntervalMs: 30, wsStaleAfterMs: 200 })
   await ix.start()
   c.mine([{ who: A, amount: 3n }])
-  await until(() => ix.currentBlock === BigInt(c.head()), 3000)
+  await until(() => at(ix) === BigInt(c.head()), 3000)
   expect(await state(ix)).toEqual(truth(c))
 })
 
@@ -148,7 +165,7 @@ test('bloom lets tip skip eth_getLogs for blocks without matches', async () => {
   await ix.start()
   const before = c.calls.eth_getLogs ?? 0
   for (let i = 0; i < 20; i++) { c.mine(i === 10 ? [{ who: A, amount: 1n }] : []); await Bun.sleep(40) }
-  await until(() => ix.currentBlock === BigInt(c.head()))
+  await until(() => at(ix) === BigInt(c.head()))
   expect(await state(ix)).toEqual(truth(c))
   expect((c.calls.eth_getLogs ?? 0) - before).toBeLessThanOrEqual(2)
 })
@@ -164,7 +181,7 @@ test('handler failure leaves no partial state (atomic chunks)', async () => {
   const ix = indexer(c, { initialBlockRange: 100 }, (amount) => { if (amount === 21n) throw new Error('boom') })
   await expect(ix.start()).rejects.toThrow('boom')
   expect((await state(ix)).incs).toBe(0)
-  expect(await ix.store.cursor()).toBeUndefined()
+  expect(await ix.store.cursor(c.chainId)).toBeUndefined()
 })
 
 test('reindex replays cached logs with zero RPC calls', async () => {
@@ -182,16 +199,16 @@ test('reindex replays cached logs with zero RPC calls', async () => {
 test('relative startBlock + setup seeds state atomically and is persisted', async () => {
   const c = chain(100, every3)
   c.finalizedLag = 0
-  const ix = indexer(c, { contracts: { Counter: { abi: counterAbi, address: COUNTER, startBlock: -10 } }, stopAtBlock: 100 })
+  const ix = indexer(c, { contracts: { Counter: { abi: counterAbi, chain: 'local', address: COUNTER, startBlock: -10 } }, stopAtBlock: 100 })
   let seededAt = -1n
   ix.setup(async ({ db, block, client }) => {
     seededAt = block
-    const v = await client.readContract<bigint>({ abi: counterAbi, address: COUNTER, functionName: 'value' })
+    const v = await client.readContract({ abi: counterAbi, address: COUNTER, functionName: 'value' })
     await db.insert('totals', { who: '0x00000000000000000000000000000000000000ff', total: v })
   })
   await ix.start()
   expect(seededAt).toBe(89n) // head 100 - 10, minus one
-  expect(await ix.store.getMeta('start:Counter')).toBe('90')
+  expect(await ix.store.getMeta(`start:${c.chainId}:Counter`)).toBe('90')
   const fromBlock90 = c.blocks.slice(90).reduce((n, b) => n + b.logs.length, 0)
   expect((await state(ix)).incs).toBe(fromBlock90)
 })
@@ -199,6 +216,7 @@ test('relative startBlock + setup seeds state atomically and is persisted', asyn
 // ---------------------------------------------------------------- versioning
 
 const get = async (ix: any, path: string) => { const r = (await ix.fetch(new Request(`http://x${path}`)))!; return { status: r.status, body: await r.json() } }
+const rangedLogFetches = (c: MockChain, since: number) => c.getLogsCalls.slice(since).filter((f) => f.address && f.fromBlock)
 
 test('handler change: new build replays from cache (no log fetches), old views serve until it is live', async () => {
   const c = chain(80, every3)
@@ -220,7 +238,7 @@ test('handler change: new build replays from cache (no log fetches), old views s
   await ix2.start()
   await until(() => ix2.status().ready)
   expect(viewDuringReplay).toBe(oldIncs) // readers still on build 1 while build 2 replays
-  expect(c.getLogsCalls.slice(before).filter((f) => f.address && f.fromBlock)).toEqual([]) // no range fetches: all from cache
+  expect(rangedLogFetches(c, before)).toEqual([]) // no range fetches: all from cache
   expect(ix2.store.liveBuild).toBe(ix2.buildId)
   expect(await viewState(ix2)).toEqual(truth(c))
 })
@@ -235,20 +253,22 @@ test('added contract: only its uncached span is fetched; rollback resumes the ke
   await until(() => ix1.status().ready)
   await ix1.stop()
 
+  const schema2 = { ...schema, other: table({ id: t.text().primaryKey(), amount: t.bigint() }) }
   const ix2 = indexer(c, {
     ...db,
-    schema: { totals: { primaryKey: 'who', columns: { who: 'hex', total: 'bigint' } }, incs: { primaryKey: 'id', columns: { id: 'text', who: 'hex', amount: 'bigint', block: 'bigint' } }, other: { primaryKey: 'id', columns: { id: 'text', amount: 'bigint' } } },
-    contracts: { Counter: { abi: counterAbi, address: COUNTER, startBlock: 0 }, Counter2: { abi: counterAbi, address: COUNTER2, startBlock: 0 } },
+    schema: schema2,
+    contracts: { Counter: { abi: counterAbi, chain: 'local', address: COUNTER, startBlock: 0 }, Counter2: { abi: counterAbi, chain: 'local', address: COUNTER2, startBlock: 0 } },
   })
-  ix2.on('Counter2:Inc', ({ event, db }) => db.insert('other', { id: event.id, amount: event.args.amount }))
+  ix2.on('Counter2:Inc' as any, ({ event, db }: any) => db.insert('other', { id: event.id, amount: event.args.amount }))
   const before = c.getLogsCalls.length
   await ix2.start()
   await until(() => ix2.status().ready)
-  const ranged = c.getLogsCalls.slice(before).filter((f) => f.fromBlock && f.address)
+  const ranged = rangedLogFetches(c, before)
   expect(ranged.length).toBeGreaterThan(0)
   expect(ranged.every((f) => JSON.stringify(f.address) === JSON.stringify([COUNTER2]))).toBe(true) // Counter came from cache
   expect(await viewState(ix2)).toEqual(truth(c))
-  expect(Number((await ix2.store.all(`SELECT count(*) AS c FROM ${ix2.store.view('other')}`))[0].c)).toBe(c.blocks.filter((b) => b.number % 4 === 0).length)
+  const others = await (ix2.db as any).selectFrom('other').select((eb: any) => eb.fn.countAll().as('c')).executeTakeFirst()
+  expect(Number(others.c)).toBe(c.blocks.filter((b) => b.number % 4 === 0).length)
   await ix2.stop()
 
   // Roll back to build 1: its tables were kept (keepBuilds: 1), so it resumes from its cursor.
@@ -273,7 +293,7 @@ test('/health, /ready and /status', async () => {
   await until(() => ix.status().ready)
   const ready = await get(ix, '/ready')
   expect(ready.status).toBe(200)
-  expect(ready.body).toMatchObject({ phase: 'live', build: ix.buildId, liveBuild: ix.buildId, lagBlocks: 0 })
+  expect(ready.body).toMatchObject({ phase: 'live', build: ix.buildId, liveBuild: ix.buildId, chains: { local: { lagBlocks: 0, phase: 'live' } } })
   expect(await ix.fetch(new Request('http://x/other'))).toBeUndefined()
   // No new heads for longer than maxHeadAgeMs -> not ready (stale), but still healthy.
   await ix.stop()
@@ -293,7 +313,7 @@ test('/health fails after a fatal start error', async () => {
 test('build id changes with handler source, schema and version; stable otherwise', () => {
   const c = chain(1)
   const mk = (opts: Record<string, any>, body: (ctx: any) => void) => {
-    const ix = createIndexer({ chainId: 1, rpc: c.url, database: ':memory:', schema: { t: { primaryKey: 'id', columns: { id: 'text' } } }, contracts: { Counter: { abi: counterAbi, address: COUNTER, startBlock: 0 } }, ...opts })
+    const ix = createIndexer({ chains: { local: { id: 1, rpc: c.url } }, database: ':memory:', schema: { t: table({ id: t.text().primaryKey() }) }, contracts: { Counter: { abi: counterAbi, chain: 'local', address: COUNTER, startBlock: 0 } }, ...opts })
     ix.on('Counter:Inc', body)
     return ix.buildId
   }
@@ -301,13 +321,17 @@ test('build id changes with handler source, schema and version; stable otherwise
   expect(mk({}, ({ db, event }) => db.insert('t', { id: event.id }))).toBe(base)
   expect(mk({}, ({ db, event }) => db.upsert('t', { id: event.id }))).not.toBe(base)
   expect(mk({ version: '2' }, ({ db, event }) => db.insert('t', { id: event.id }))).not.toBe(base)
-  expect(mk({ schema: { t: { primaryKey: 'id', columns: { id: 'text', x: 'int' } } } }, ({ db, event }) => db.insert('t', { id: event.id }))).not.toBe(base)
+  expect(mk({ schema: { t: table({ id: t.text().primaryKey(), x: t.int() }) } }, ({ db, event }) => db.insert('t', { id: event.id }))).not.toBe(base)
 })
 
 // ---------------------------------------------------------------- several processes, one database
 
 const logsIn = (c: MockChain, from: number, to: number) => c.blocks.filter((b) => b.number >= from && b.number <= to).reduce((n, b) => n + b.logs.length, 0)
-const sharedLogs = async (ix: any, where = 'true') => Number((await ix.store.all(`SELECT count(*) AS c FROM ${ix.store.backend.name('_logs')} WHERE ${where}`))[0].c)
+const countInternal = async (ix: any, table: string, where = '1 = 1') => {
+  const { sql } = await import('kysely')
+  const r = await sql<{ c: number }>`SELECT count(*) AS c FROM ${ix.store.viewRef(table)} WHERE ${sql.raw(where)}`.execute(ix.store.k)
+  return Number(r.rows[0]!.c)
+}
 
 test('same build started while the old process still runs: new tables, new process takes the views, old one never takes them back', async () => {
   const c = chain(60, every3)
@@ -325,7 +349,7 @@ test('same build started while the old process still runs: new tables, new proce
   expect(ix2.store.liveBuild).toBe(ix2.store.id)
 
   for (let i = 0; i < 5; i++) { c.mine([{ who: A, amount: 2n }]); await Bun.sleep(30) }
-  await until(() => ix1.currentBlock === BigInt(c.head()) && ix2.currentBlock === BigInt(c.head()))
+  await until(() => at(ix1) === BigInt(c.head()) && at(ix2) === BigInt(c.head()))
   await until(() => !ix1.status().ready) // its heartbeat sees it is no longer live
   expect(ix1.status().liveBuild).toBe(ix2.store.id)
   expect(await state(ix1)).toEqual(truth(c)) // the old process kept its own tables correct
@@ -344,12 +368,12 @@ test('a reorg seen by one process only reverts its own tables; the shared cache 
   await until(() => ix2.status().ready)
 
   for (let i = 0; i < 4; i++) c.mine([{ who: A, amount: 100n }])
-  await until(() => ix1.currentBlock === BigInt(c.head()) && ix2.currentBlock === BigInt(c.head()))
+  await until(() => at(ix1) === BigInt(c.head()) && at(ix2) === BigInt(c.head()))
   c.reorg(3, [[{ who: B, amount: 7n }], [], [{ who: A, amount: 1n }, { who: B, amount: 2n }], []])
-  await until(() => ix1.metrics.reorgs > 0 && ix2.metrics.reorgs > 0 && ix1.currentBlock === BigInt(c.head()) && ix2.currentBlock === BigInt(c.head()))
+  await until(() => metrics(ix1).reorgs > 0 && metrics(ix2).reorgs > 0 && at(ix1) === BigInt(c.head()) && at(ix2) === BigInt(c.head()))
   expect(await state(ix1)).toEqual(truth(c))
   expect(await state(ix2)).toEqual(truth(c))
-  expect(await sharedLogs(ix1, `block > ${c.head() - c.finalizedLag}`)).toBe(0)
+  expect(await countInternal(ix1, '_logs', `block > ${c.head() - c.finalizedLag}`)).toBe(0)
 })
 
 test('unfinalized logs move into the shared cache once finalized', async () => {
@@ -358,14 +382,13 @@ test('unfinalized logs move into the shared cache once finalized', async () => {
   const ix = indexer(c, { finalityCheckIntervalMs: 0 })
   await ix.start()
   for (let i = 0; i < 15; i++) { c.mine([{ who: A, amount: 1n }]); await Bun.sleep(40) }
-  await until(() => ix.currentBlock === BigInt(c.head()))
-  c.mine(); // one more head so finality is re-read after the last block
-  await until(() => ix.currentBlock === BigInt(c.head()) && ix.store.cachedTo === ix.store.finalized && ix.store.finalized >= BigInt(c.head() - 11))
-  const F = Number(ix.store.finalized)
-  expect(await sharedLogs(ix)).toBe(logsIn(c, 0, F))
-  const pending = Number((await ix.store.all(`SELECT count(*) AS c FROM ${ix.store.backend.name('_pending_logs')}`))[0].c)
-  expect(pending).toBe(logsIn(c, F + 1, c.head()))
-  const cov = await ix.store.getCoverage(`${COUNTER.toLowerCase()}:${INC}`)
+  await until(() => at(ix) === BigInt(c.head()))
+  c.mine() // one more head so finality is re-read after the last block
+  await until(() => at(ix) === BigInt(c.head()) && ix.store.getCachedTo(c.chainId) === ix.chain('local').finalized && ix.chain('local').finalized >= BigInt(c.head() - 11))
+  const F = Number(ix.chain('local').finalized)
+  expect(await countInternal(ix, '_logs')).toBe(logsIn(c, 0, F))
+  expect(await countInternal(ix, '_pending_logs')).toBe(logsIn(c, F + 1, c.head()))
+  const cov = await ix.store.getCoverage(c.chainId, `${COUNTER.toLowerCase()}:${INC}`)
   expect(cov?.to).toBe(BigInt(F))
   expect(await state(ix)).toEqual(truth(c))
 })
@@ -373,8 +396,106 @@ test('unfinalized logs move into the shared cache once finalized', async () => {
 test('insert of an existing primary key fails the chunk', async () => {
   const c = chain(10, (i) => (i === 3 || i === 6 ? [{ who: A, amount: 1n }] : []))
   c.finalizedLag = 0
-  const ix = createIndexer({ chainId: 31337, rpc: c.url, ...freshDb(), log: () => {}, schema: { t: { primaryKey: 'who', columns: { who: 'hex' } } }, contracts: { Counter: { abi: counterAbi, address: COUNTER, startBlock: 0 } } })
+  const ix = createIndexer({ chains: { local: { id: c.chainId, rpc: c.url } }, ...freshDb(), log: () => {}, schema: { t: table({ who: t.hex().primaryKey() }) }, contracts: { Counter: { abi: counterAbi, chain: 'local', address: COUNTER, startBlock: 0 } } })
   ix.on('Counter:Inc', async ({ event, db }) => { await db.insert('t', { who: event.args.who }) })
   indexers.push(ix)
   await expect(ix.start()).rejects.toThrow('insert conflict')
+})
+
+// ---------------------------------------------------------------- multiple chains
+
+test('two chains: one store, per-chain cursors; a reorg on one chain reverts only its own writes', async () => {
+  const a = chain(40, every3, 1001)
+  const b = chain(30, (i) => (i % 2 === 0 ? [{ who: A, amount: 10n }] : []), 1002)
+  a.finalizedLag = 5
+  b.finalizedLag = 15
+  const perChain = { counts: table({ chainId: t.int().notNull(), who: t.hex().notNull(), total: t.bigint().notNull() }, { primaryKey: ['chainId', 'who'] }) }
+  const ix = createIndexer({
+    chains: { a: { id: 1001, rpc: a.url, tipDistance: 3, pollingIntervalMs: 30 }, b: { id: 1002, rpc: b.url, tipDistance: 3, pollingIntervalMs: 30 } },
+    ...freshDb(),
+    log: () => {},
+    schema: perChain,
+    contracts: { Counter: { abi: counterAbi, chain: { a: { address: COUNTER, startBlock: 0 }, b: { address: COUNTER, startBlock: 0 } } } },
+  })
+  ix.on('Counter:Inc', async ({ event, db, chain }) => {
+    await db.upsert('counts', { chainId: chain.id, who: event.args.who, total: event.args.amount }, (r) => ({ total: r.total + event.args.amount }))
+  })
+  indexers.push(ix)
+  await ix.start()
+  await until(() => ix.status().ready)
+  expect(Object.keys(ix.status().chains).sort()).toEqual(['a', 'b'])
+
+  for (let i = 0; i < 4; i++) { b.mine([{ who: B, amount: 5n }]); a.mine([{ who: B, amount: 1n }]) }
+  await until(() => ix.chain('a').cursor === BigInt(a.head()) && ix.chain('b').cursor === BigInt(b.head()))
+  b.reorg(3, [[{ who: A, amount: 1000n }], [], [], []])
+  await until(() => ix.chain('b').metrics.reorgs > 0 && ix.chain('b').cursor === BigInt(b.head()))
+  expect(ix.chain('a').metrics.reorgs).toBe(0)
+
+  const rows = await ix.db.selectFrom('counts').selectAll().orderBy('chainId').orderBy('who').execute()
+  const expected = [...a.totals()].map(([who, total]) => ({ chainId: 1001, who, total })).concat([...b.totals()].map(([who, total]) => ({ chainId: 1002, who, total })))
+  expect(rows as any[]).toEqual(expected.sort((x, y) => x.chainId - y.chainId || (x.who < y.who ? -1 : 1)))
+})
+
+test('contract config referencing an unknown chain is rejected', () => {
+  expect(() => createIndexer({ chains: { a: { id: 1, rpc: 'http://x' } }, database: ':memory:', schema, contracts: { C: { abi: counterAbi, chain: 'nope' as any, address: COUNTER, startBlock: 0 } } })).toThrow('unknown chain')
+})
+
+// ---------------------------------------------------------------- typed reads
+
+test('typed reader decodes bigint/bool/json/int columns on both backends, from another connection too', async () => {
+  const c = chain(20, every3)
+  c.finalizedLag = 0
+  const rich = {
+    item: table({
+      id: t.text().primaryKey(),
+      amount: t.bigint().notNull(),
+      neg: t.bigint(),
+      flag: t.bool().notNull(),
+      meta: t.json<{ who: string; amounts: string[] }>(),
+      n: t.int().notNull(),
+    }),
+  }
+  const db = sharedDb()
+  const ix = createIndexer({
+    chains: { local: { id: c.chainId, rpc: c.url, stopAtBlock: 20 } },
+    ...db,
+    log: () => {},
+    schema: rich,
+    contracts: { Counter: { abi: counterAbi, chain: 'local', address: COUNTER, startBlock: 0 } },
+  })
+  ix.on('Counter:Inc', async ({ event, db }) => {
+    await db.insert('item', { id: event.id, amount: event.args.amount * 10n ** 30n, neg: -event.args.amount, flag: event.args.amount % 2n === 0n, meta: { who: event.args.who, amounts: [String(event.args.amount)] }, n: Number(event.block.number) })
+  })
+  indexers.push(ix)
+  await ix.start()
+  const rows = await ix.db.selectFrom('item').selectAll().where('n', '>=', 6).orderBy('amount', 'asc').execute()
+  expect(rows.length).toBe(c.blocks.filter((b) => b.number >= 6 && b.logs.length).length)
+  const r = rows[0]!
+  expect(typeof r.amount).toBe('bigint')
+  expect(r.amount).toBe(6n * 10n ** 30n)
+  expect(r.neg).toBe(-6n)
+  expect(r.flag).toBe(true)
+  expect(r.meta).toEqual({ who: B, amounts: ['6'] })
+  expect(r.n).toBe(6)
+  // ORDER BY on bigint columns sorts numerically (fixed-width text on SQLite, numeric on Postgres)
+  expect(rows.map((x) => x.amount)).toEqual([...rows.map((x) => x.amount)].sort((x, y) => (x < y ? -1 : 1)))
+  const sorted = await ix.db.selectFrom('item').select('neg').orderBy('neg', 'asc').execute()
+  expect(sorted[0]!.neg).toBe(-18n)
+
+  const reader = createReader(rich, db)
+  const viaReader = await reader.selectFrom('item').select(['id', 'amount', 'flag']).where('id', '=', r.id).executeTakeFirstOrThrow()
+  expect(viaReader).toEqual({ id: r.id, amount: r.amount, flag: true })
+  await reader.destroy()
+})
+
+test('generateTypes emits a standalone Kysely DB interface', () => {
+  const src = generateTypes({ ...schema, extra: table({ id: t.int().primaryKey(), data: t.json(), on: t.bool() }) })
+  expect(src).toContain('export interface Totals {')
+  expect(src).toContain('  total: bigint')
+  expect(src).toContain('  who: `0x${string}`')
+  expect(src).toContain('  data: unknown | null')
+  expect(src).toContain('export interface DB {')
+  expect(src).toContain('export class IndexerPlugin')
+  const file = join(mkdtempSync(join(tmpdir(), 'evmidx-types-')), 'db.ts')
+  writeFileSync(file, src)
 })

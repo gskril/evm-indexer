@@ -1,5 +1,6 @@
 /**
- * Sync engine.
+ * Multi-chain sync engine. Each chain runs its own loop (one `ChainSync`); all
+ * chains write to one store, one unit of work at a time.
  *
  *  [start ........ finalized]  BACKFILL: wide eth_getLogs ranges, concurrent
  *                              fetch, sequential processing, no undo log.
@@ -9,11 +10,19 @@
  *                              back to http polling). Parent-hash chain
  *                              checked, bloom pre-filter, eth_getLogs by
  *                              blockHash. Reorgs revert via the undo log.
+ *
+ * Chains advance independently; handlers on different chains are not ordered
+ * relative to each other.
  */
+import type { Kysely } from 'kysely'
 import {
   type Abi,
   type AbiEvent,
   type Address,
+  type ContractFunctionArgs,
+  type ContractFunctionName,
+  type ContractFunctionReturnType,
+  type GetEventArgs,
   decodeEventLog,
   decodeFunctionResult,
   encodeFunctionData,
@@ -23,33 +32,21 @@ import {
 } from 'viem'
 
 import { bloomMayMatch } from './bloom.ts'
+import { Mutex } from './dialects.ts'
 import { preflight, redact } from './preflight.ts'
 import { HeadWatcher, HttpRpc, type RawHeader, RpcError, hex, sleep } from './rpc.ts'
-import { type Db, type LogRow, type Schema, Store } from './store.ts'
+import type { Database, Schema } from './schema.ts'
+import { type Db, type LogRow, Store } from './store.ts'
 
-export type ContractConfig = {
-  abi: Abi
-  address?: Address | Address[]
-  /** Child contracts discovered from a factory event. */
-  factory?: { address: Address; event: AbiEvent; parameter: string }
-  /** Absolute block, or negative = that many blocks before the head at first start (persisted). */
-  startBlock: number | bigint
-  endBlock?: number | bigint
-}
+// ---------------------------------------------------------------- config types
 
-export type IndexerConfig = {
-  chainId: number
+export type ChainConfig = {
+  id: number
   /** One or more HTTP endpoints. Requests fail over in order. All are preflight-checked. */
   rpc: string | string[]
   /** Websocket endpoint for newHeads. Optional; HTTP polling is the fallback. */
   ws?: string
-  /** SQLite file path (or ':memory:'), or a postgres:// URL. */
-  database: string
-  /** Postgres schema for tables and views. Default `public`. */
-  databaseSchema?: string
-  schema: Schema
-  contracts: Record<string, ContractConfig>
-  /** How finality is determined. Default: the `finalized` block tag. */
+  /** How finality is determined. Default: the `finalized` block tag (64 confirmations if unsupported). */
   finality?: 'finalized' | { confirmations: number }
   /** Upper bound for eth_getLogs ranges (adaptive below it). Default 100_000. */
   maxBlockRange?: number
@@ -64,31 +61,95 @@ export type IndexerConfig = {
   wsStaleAfterMs?: number
   /** Skip eth_getLogs for tip blocks whose logsBloom rules them out. Default true. */
   useBloom?: boolean
-  /** Don't index past this block and don't go live (benchmarks / tests). */
+  /** How often to re-read the finalized block (moves logs into the shared cache, prunes undo). Default 60s. */
+  finalityCheckIntervalMs?: number
+  /** Don't index past this block on this chain and don't follow the tip (benchmarks / tests). */
   stopAtBlock?: number | bigint
+}
+
+export type ContractPlacement = {
+  address?: Address | readonly Address[]
+  /** Child contracts discovered from a factory event. */
+  factory?: { address: Address; event: AbiEvent; parameter: string }
+  /** Absolute block, or negative = that many blocks before the head at first start (persisted). */
+  startBlock: number | bigint
+  endBlock?: number | bigint
+}
+/** A contract on one chain (`chain: 'base'`), or the same ABI on several (`chain: { base: {...}, optimism: {...} }`). */
+export type ContractConfig<A extends Abi = Abi, CN extends string = string> =
+  | ({ abi: A; chain: CN } & ContractPlacement)
+  | { abi: A; chain: { [K in CN]?: ContractPlacement } }
+
+export type IndexerConfig<S extends Schema = Schema, C = Record<string, ContractConfig>, Ch extends Record<string, ChainConfig> = Record<string, ChainConfig>> = {
+  chains: Ch
+  contracts: C
+  schema: S
+  /** SQLite file path (or ':memory:'), or a postgres:// URL. */
+  database: string
+  /** Postgres schema for tables and views. Default `public`. */
+  databaseSchema?: string
   /**
    * Bump to force a new build when something the build id can't see changed
-   * (e.g. a helper imported by a handler). Schema, contract config and handler
-   * source are hashed automatically.
+   * (e.g. a helper imported by a handler). Schema, chains, contract config and
+   * handler source are hashed automatically.
    */
   version?: string
   /** Old builds to keep (besides the live one) after a new build goes live, for fast rollback. Default 1. */
   keepBuilds?: number
-  /** `/ready` thresholds. Default: within 20 blocks of the head and a head seen in the last 60s. */
+  /** `/ready` thresholds, per chain. Default: within 20 blocks of the head and a head seen in the last 60s. */
   readiness?: { maxLagBlocks?: number; maxHeadAgeMs?: number }
-  /** How often to re-read the finalized block above it (moves logs into the shared cache, prunes undo). Default 60s. */
-  finalityCheckIntervalMs?: number
   /** A process whose heartbeat is older than this no longer holds its tables. Default 30s. */
   leaseMs?: number
+  /** Row cache size before eviction. Default 250k rows. */
+  maxCacheRows?: number
   log?: (msg: string) => void
 }
 
+// ---------------------------------------------------------------- handler types
+
+type EventNames<A extends Abi> = Extract<A[number], { type: 'event' }>['name']
+export type EventKey<C> = { [N in keyof C & string]: C[N] extends { abi: infer A extends Abi } ? `${N}:${EventNames<A>}` : never }[keyof C & string]
+type AbiOf<C, K> = K extends `${infer N}:${string}` ? (N extends keyof C ? (C[N] extends { abi: infer A extends Abi } ? A : Abi) : Abi) : Abi
+type EventOf<K> = K extends `${string}:${infer E}` ? E : string
+/** Decoded event args; `Record<string, any>` when the ABI isn't `as const`. */
+export type EventArgs<A extends Abi, E extends string> = Abi extends A ? Record<string, any> : GetEventArgs<A, E, { EnableUnion: false; IndexedOnly: false; Required: true }>
+
+export type IndexedEvent<Args = Record<string, any>, Name extends string = string> = {
+  /** `<chainId>-<block>-<logIndex>`: unique across chains, sortable within a chain. */
+  id: string
+  name: Name
+  contract: string
+  args: Args
+  log: { address: Address; logIndex: number; topics: `0x${string}`[]; data: `0x${string}` }
+  block: { number: bigint; hash: `0x${string}`; timestamp: bigint }
+  transaction: { hash: `0x${string}` }
+}
+
+export type ReadClient = {
+  /** eth_call pinned to the event's block hash (EIP-1898), cached for reindexing. */
+  readContract<const A extends Abi, F extends ContractFunctionName<A, 'pure' | 'view'>, const Args extends ContractFunctionArgs<A, 'pure' | 'view', F>>(p: {
+    abi: A
+    address: Address
+    functionName: F
+    args?: Args
+    blockNumber?: bigint
+  }): Promise<ContractFunctionReturnType<A, 'pure' | 'view', F, Args>>
+}
+
+export type HandlerContext<S extends Schema = Schema, Args = Record<string, any>, Name extends string = string> = {
+  event: IndexedEvent<Args, Name>
+  chain: { name: string; id: number }
+  db: Db<S>
+  client: ReadClient
+}
+export type Handler<S extends Schema = Schema, Args = Record<string, any>, Name extends string = string> = (ctx: HandlerContext<S, Args, Name>) => void | Promise<void>
+export type SetupContext<S extends Schema = Schema> = { chain: { name: string; id: number }; db: Db<S>; block: bigint; client: ReadClient }
+/** Runs once per chain on a fresh instance, atomically, pinned to the block before that chain's start. */
+export type SetupFn<S extends Schema = Schema> = (ctx: SetupContext<S>) => void | Promise<void>
+
 export type Phase = 'starting' | 'replaying' | 'backfill' | 'catchup' | 'live' | 'stopped' | 'failed'
-export type IndexerStatus = {
-  build: string
-  /** Table set this process writes (the build id, plus a suffix if another live process holds that build). */
-  instance: string | null
-  liveBuild: string | null
+export type ChainStatus = {
+  id: number
   phase: Phase
   ready: boolean
   cursor: string
@@ -100,30 +161,18 @@ export type IndexerStatus = {
   rpcRequests: number
   lastError: string | null
 }
-
-export type IndexedEvent = {
-  id: string
-  name: string
-  contract: string
-  args: Record<string, any>
-  log: { address: Address; logIndex: number; topics: `0x${string}`[]; data: `0x${string}` }
-  block: { number: bigint; hash: `0x${string}`; timestamp: bigint }
-  transaction: { hash: `0x${string}` }
+export type IndexerStatus = {
+  build: string
+  /** Table set this process writes (the build id, plus a suffix if another live process holds that build). */
+  instance: string | null
+  liveBuild: string | null
+  phase: Phase
+  ready: boolean
+  lastError: string | null
+  chains: Record<string, ChainStatus>
 }
 
-export type HandlerContext = {
-  event: IndexedEvent
-  /** Async: `await db.find(...)`, `await db.insert(...)`. Writes are buffered and committed per chunk. */
-  db: Db
-  client: {
-    /** eth_call pinned to the event's block hash (EIP-1898), cached for reindexing. */
-    readContract<T = unknown>(p: { abi: Abi; address: Address; functionName: string; args?: readonly unknown[]; blockNumber?: bigint }): Promise<T>
-  }
-}
-export type Handler = (ctx: HandlerContext) => void | Promise<void>
-export type SetupContext = { db: Db; block: bigint; client: HandlerContext['client'] }
-/** Runs once on a fresh database, atomically with the first chunk, pinned to the block before the start. */
-export type SetupFn = (ctx: SetupContext) => void | Promise<void>
+// ---------------------------------------------------------------- internals
 
 type RawLog = {
   address: string
@@ -135,8 +184,9 @@ type RawLog = {
   transactionHash: `0x${string}`
   logIndex: string
   removed?: boolean
+  /** Set when blockTimestamp came from a header we fetched or from our own cache. */
+  tsTrusted?: boolean
 }
-
 type Source = {
   contract: string
   start: bigint
@@ -146,109 +196,103 @@ type Source = {
   selectors: Map<string, AbiEvent>
 }
 type Filter = { key: string; address: string; topic: string; from: bigint; to: bigint }
+type Placement = { contract: string; abi: Abi; address: string[]; factory?: ContractPlacement['factory']; startBlock: bigint; endBlock?: bigint; relativeStart: boolean }
 const MAX_BLOCK = BigInt(Number.MAX_SAFE_INTEGER)
 
-export class Indexer {
-  private _store?: Store
+function placements(contracts: Record<string, ContractConfig>, chainName: string): Placement[] {
+  const out: Placement[] = []
+  for (const [contract, c] of Object.entries(contracts)) {
+    const p: ContractPlacement | undefined = typeof c.chain === 'string' ? (c.chain === chainName ? (c as ContractPlacement) : undefined) : c.chain[chainName]
+    if (!p) continue
+    const address = p.address === undefined ? [] : (Array.isArray(p.address) ? [...p.address] : [p.address as string]).map((a) => a.toLowerCase())
+    out.push({ contract, abi: c.abi, address, factory: p.factory, startBlock: BigInt(p.startBlock), endBlock: p.endBlock === undefined ? undefined : BigInt(p.endBlock), relativeStart: BigInt(p.startBlock) < 0n })
+  }
+  return out
+}
+
+/** One chain's sync loop. */
+class ChainSync {
   readonly rpc: HttpRpc
-  private cfg: Required<Pick<IndexerConfig, 'maxBlockRange' | 'initialBlockRange' | 'concurrency' | 'tipDistance' | 'pollingIntervalMs' | 'useBloom'>> & IndexerConfig
-  private handlers = new Map<string, Handler[]>()
-  private setupFn?: SetupFn
+  readonly cfg: Required<Pick<ChainConfig, 'maxBlockRange' | 'initialBlockRange' | 'concurrency' | 'tipDistance' | 'pollingIntervalMs' | 'useBloom'>> & ChainConfig
+  readonly id: number
+  phase: Phase = 'starting'
+  lastError?: string
+  lastHead?: { number: bigint; at: number }
+  cursor = 0n
+  finalized = 0n
+  watcher?: HeadWatcher
+  readonly metrics = { reorgs: 0, revertedWrites: 0, tipBlocks: 0, tipBlocksSkippedByBloom: 0, logs: 0 }
+  private placements: Placement[]
   private sources = new Map<string, Source[]>() // address -> sources
   private factories = new Map<string, { contract: string; selector: string; event: AbiEvent; parameter: string; start: bigint }[]>()
   private rangeEstimate: number
-  /** Hard range cap learned from provider error hints. */
   private rangeCap = Number.MAX_SAFE_INTEGER
-  private cursor = 0n
-  private watcher?: HeadWatcher
   private headQueue: RawHeader[] = []
   private processing = false
-  private stopped = false
   private lastFinalityCheck = 0
-  private log: (msg: string) => void
-  private _buildId?: string
-  private phase: Phase = 'starting'
-  private lastHead?: { number: bigint; at: number }
-  private lastError?: string
-  private server?: ReturnType<typeof Bun.serve>
-  /** A more recently started process went live; don't try to take the views back. */
-  private superseded = false
-  readonly metrics = { reorgs: 0, revertedWrites: 0, tipBlocks: 0, tipBlocksSkippedByBloom: 0, logs: 0 }
+  private trustTimestamps?: boolean
+  private stopAt?: bigint
 
-  constructor(config: IndexerConfig) {
-    this.cfg = {
-      maxBlockRange: 100_000,
-      initialBlockRange: 10_000,
-      concurrency: 4,
-      tipDistance: 10,
-      pollingIntervalMs: 2_000,
-      useBloom: true,
-      ...config,
-    }
-    this.log = config.log ?? ((m) => console.log(`[indexer] ${m}`))
+  constructor(
+    readonly name: string,
+    config: ChainConfig,
+    private ix: Indexer<any, any, any>,
+  ) {
+    this.cfg = { maxBlockRange: 100_000, initialBlockRange: 10_000, concurrency: 4, tipDistance: 10, pollingIntervalMs: 2_000, useBloom: true, ...config }
+    this.id = config.id
     this.rangeEstimate = this.cfg.initialBlockRange
     this.rpc = new HttpRpc({ urls: Array.isArray(config.rpc) ? config.rpc : [config.rpc] })
+    this.placements = placements(ix.contracts, name)
+    this.stopAt = config.stopAtBlock === undefined ? undefined : BigInt(config.stopAtBlock)
   }
-
-  /** Opened by start(), once handlers are registered (they are part of the build id). */
-  get store(): Store {
-    if (!this._store) throw new Error('store is opened by start()')
-    return this._store
+  private get store() {
+    return this.ix.store
   }
-  /** Hash of schema + contract config + handler code. Each build gets its own tables. */
-  get buildId(): string {
-    return (this._buildId ??= this.fingerprint().slice(2, 12))
+  private log(msg: string) {
+    this.ix.log(`[${this.name}] ${msg}`)
   }
-
-  on(key: `${string}:${string}`, handler: Handler) {
-    const [contract, event] = key.split(':')
-    const c = this.cfg.contracts[contract!]
-    if (!c) throw new Error(`unknown contract ${contract}`)
-    if (!c.abi.some((i) => i.type === 'event' && i.name === event)) throw new Error(`event ${event} not in ${contract} abi`)
-    this.handlers.set(key, [...(this.handlers.get(key) ?? []), handler])
-    return this
+  get stopped() {
+    return this.ix.isStopped
   }
-
-  /** Seed state at the start block (e.g. when not indexing from deployment). */
-  setup(fn: SetupFn) {
-    this.setupFn = fn
-    return this
+  get hasContracts() {
+    return this.placements.length > 0
+  }
+  get isLive() {
+    return this.phase === 'live' || (this.phase === 'stopped' && this.stopAt !== undefined && this.cursor >= this.stopAt)
   }
 
   // ---------------------------------------------------------------- setup
 
-  private async buildSources() {
+  private buildSources(children: { address: string; contract: string; block: bigint }[]) {
     this.sources.clear()
     this.factories.clear()
-    for (const [name, c] of Object.entries(this.cfg.contracts)) {
-      const selectors = new Map<string, AbiEvent>()
-      for (const item of c.abi) {
-        if (item.type === 'event' && this.handlers.has(`${name}:${item.name}`)) selectors.set(toEventSelector(item), item)
+    for (const p of this.placements) {
+      const src: Source = { contract: p.contract, start: p.startBlock, end: p.endBlock ?? MAX_BLOCK, covFrom: p.startBlock, selectors: this.selectorsFor(p) }
+      if (p.factory) {
+        const f = p.factory.address.toLowerCase()
+        this.factories.set(f, [...(this.factories.get(f) ?? []), { contract: p.contract, selector: toEventSelector(p.factory.event), event: p.factory.event, parameter: p.factory.parameter, start: src.start }])
       }
-      const start = BigInt(c.startBlock)
-      const src: Source = { contract: name, start, end: c.endBlock === undefined ? MAX_BLOCK : BigInt(c.endBlock), covFrom: start, selectors }
-      if (c.factory) {
-        const f = c.factory.address.toLowerCase()
-        this.factories.set(f, [...(this.factories.get(f) ?? []), { contract: name, selector: toEventSelector(c.factory.event), event: c.factory.event, parameter: c.factory.parameter, start: src.start }])
-      }
-      for (const a of c.address === undefined ? [] : Array.isArray(c.address) ? c.address : [c.address]) {
-        this.addSource(a, src)
-      }
+      for (const a of p.address) this.addSource(a, src)
     }
-    for (const child of await this.store.children()) this.addChild(child.address, child.contract, child.block)
+    for (const child of children) this.addChild(child.address, child.contract, child.block)
+  }
+  private async reloadSources() {
+    this.buildSources(await this.store.children(this.id))
+  }
+  private selectorsFor(p: Placement) {
+    const selectors = new Map<string, AbiEvent>()
+    for (const item of p.abi) if (item.type === 'event' && this.ix.hasHandler(`${p.contract}:${item.name}`)) selectors.set(toEventSelector(item), item)
+    return selectors
   }
   private addSource(address: string, src: Source) {
-    const a = address.toLowerCase()
-    this.sources.set(a, [...(this.sources.get(a) ?? []), src])
+    this.sources.set(address, [...(this.sources.get(address) ?? []), src])
   }
   private addChild(address: string, contract: string, createdAt: bigint) {
     const a = address.toLowerCase()
     if (this.sources.get(a)?.some((s) => s.contract === contract)) return false
-    const c = this.cfg.contracts[contract]!
-    const selectors = new Map<string, AbiEvent>()
-    for (const item of c.abi) if (item.type === 'event' && this.handlers.has(`${contract}:${item.name}`)) selectors.set(toEventSelector(item), item)
-    const start = BigInt(c.startBlock)
-    this.addSource(a, { contract, start, end: c.endBlock === undefined ? MAX_BLOCK : BigInt(c.endBlock), covFrom: createdAt > start ? createdAt : start, selectors })
+    const p = this.placements.find((x) => x.contract === contract)
+    if (!p) return false
+    this.addSource(a, { contract, start: p.startBlock, end: p.endBlock ?? MAX_BLOCK, covFrom: createdAt > p.startBlock ? createdAt : p.startBlock, selectors: this.selectorsFor(p) })
     return true
   }
 
@@ -275,13 +319,7 @@ export class Indexer {
     return { addresses: [...addresses], topics: [...topics] }
   }
 
-  private fingerprint() {
-    const c = Object.entries(this.cfg.contracts).map(([n, c]) => [n, c.address, c.factory?.address, c.factory?.parameter, String(c.startBlock), String(c.endBlock)])
-    const handlers = [...this.handlers].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, hs]) => [k, hs.map((h) => h.toString())])
-    return keccak256(toHex(JSON.stringify({ chain: this.cfg.chainId, c, schema: this.cfg.schema, handlers, setup: this.setupFn?.toString(), version: this.cfg.version })))
-  }
-
-  /** Every (address, topic0) pair this build reads, with the block span it needs. */
+  /** Every (address, topic0) pair this chain reads, with the block span it needs. */
   private filters(): Filter[] {
     const out = new Map<string, Filter>()
     const add = (address: string, topic: string, from: bigint, to: bigint) => {
@@ -295,167 +333,98 @@ export class Indexer {
     return [...out.values()]
   }
 
+  /** Part of the build fingerprint. Relative start blocks are hashed as given, not resolved. */
+  fingerprint() {
+    return { id: this.id, contracts: this.placements.map((p) => [p.contract, p.address, p.factory?.address, p.factory?.parameter, String(p.startBlock), String(p.endBlock)]) }
+  }
 
   // ---------------------------------------------------------------- lifecycle
 
-  async start() {
-    try {
-      await this.run()
-    } catch (e) {
-      this.phase = 'failed'
-      this.lastError = (e as Error).message
-      throw e
-    }
-  }
-
-  private async run() {
-    this._store ??= await Store.open(this.cfg.database, this.cfg.schema, { buildHash: this.buildId, pgSchema: this.cfg.databaseSchema, leaseMs: this.cfg.leaseMs, log: this.log })
-    const prevLive = this.store.liveBuild
-    const inst = this.store.id !== this.buildId ? ` as instance ${this.store.id} (another process holds ${this.buildId})` : ''
-    this.log(`build ${this.buildId}${inst}${prevLive && prevLive !== this.store.id ? `; live instance ${prevLive} keeps serving until this one catches up` : ''}`)
-    // Resolve relative start blocks once and persist them, so restarts don't move the start.
-    if (Object.values(this.cfg.contracts).some((c) => BigInt(c.startBlock) < 0n)) {
+  /** Resolve relative starts, preflight the RPCs, load sources and the cursor; run setup on a fresh instance. */
+  async prepare() {
+    if (this.placements.some((p) => p.relativeStart)) {
       const head = BigInt(await this.rpc.request('eth_blockNumber', []))
-      for (const [name, c] of Object.entries(this.cfg.contracts)) {
-        if (BigInt(c.startBlock) >= 0n) continue
-        const key = `start:${name}`
-        const resolved = (await this.store.getMeta(key)) ?? String(head + BigInt(c.startBlock))
+      for (const p of this.placements) {
+        if (!p.relativeStart) continue
+        const key = `start:${this.id}:${p.contract}`
+        const resolved = (await this.store.getMeta(key)) ?? String(head + p.startBlock)
         await this.store.setMeta(key, resolved)
-        c.startBlock = BigInt(resolved)
+        p.startBlock = BigInt(resolved)
       }
     }
-    const minStart = Object.values(this.cfg.contracts).reduce((m, c) => (BigInt(c.startBlock) < m ? BigInt(c.startBlock) : m), BigInt(Number.MAX_SAFE_INTEGER))
-    const staticAddrs = Object.values(this.cfg.contracts).flatMap((c) => [...(c.address === undefined ? [] : Array.isArray(c.address) ? c.address : [c.address]), ...(c.factory ? [c.factory.address] : [])])
-    await preflight({ urls: Array.isArray(this.cfg.rpc) ? this.cfg.rpc : [this.cfg.rpc], chainId: this.cfg.chainId, startBlock: minStart, addresses: staticAddrs, log: this.log })
+    const minStart = this.placements.reduce((m, p) => (p.startBlock < m ? p.startBlock : m), MAX_BLOCK)
+    const staticAddrs = this.placements.flatMap((p) => [...p.address, ...(p.factory ? [p.factory.address] : [])])
+    await preflight({ urls: Array.isArray(this.cfg.rpc) ? this.cfg.rpc : [this.cfg.rpc], chainId: this.id, startBlock: minStart, addresses: staticAddrs, log: (m) => this.log(m) })
+    await this.reloadSources()
+    const stored = await this.store.cursor(this.id)
+    this.cursor = stored ?? minStart - 1n
+    if (this.store.getCachedTo(this.id) === undefined) await this.store.setCachedTo(this.id, this.cursor)
+    if (stored === undefined && this.ix.setupFn) await this.runSetup(this.cursor)
+  }
 
-    await this.buildSources()
-
-    const storedCursor = await this.store.cursor()
-    this.cursor = storedCursor ?? minStart - 1n
-    if (this.store.cachedTo === undefined) await this.store.setCachedTo(storedCursor ?? this.cursor)
-    if (storedCursor === undefined && this.setupFn) await this.runSetup(this.cursor)
-    const stopAt = this.cfg.stopAtBlock === undefined ? undefined : BigInt(this.cfg.stopAtBlock)
-
-    // Phase 1: replay what the shared log cache already has, then backfill up to finalized.
-    const finalized = await this.fetchFinalized()
-    this.store.finalized = finalized
+  /** Replay from the shared cache and backfill to finality (or stopAtBlock). Returns true if this chain is done. */
+  async backfillPhase(): Promise<boolean> {
+    this.finalized = await this.fetchFinalized()
     // Unfinalized logs from a previous run that have finalized since go to the shared cache first.
-    await this.store.promote(finalized < this.cursor ? finalized : this.cursor, this.filters())
-    const backfillTo = stopAt !== undefined && stopAt < finalized ? stopAt : finalized
+    await this.store.promote(this.id, this.finalized < this.cursor ? this.finalized : this.cursor, this.filters())
+    const backfillTo = this.stopAt !== undefined && this.stopAt < this.finalized ? this.stopAt : this.finalized
     await this.replayFromCache(backfillTo)
     this.phase = 'backfill'
     if (this.cursor < backfillTo) await this.backfill(this.cursor + 1n, backfillTo)
-    if (stopAt !== undefined && this.cursor >= stopAt) {
-      await this.goLive()
+    if (this.stopAt !== undefined && this.cursor >= this.stopAt) {
       this.phase = 'stopped'
-      return this.log(`reached stopAtBlock ${stopAt}`)
+      this.log(`reached stopAtBlock ${this.stopAt}`)
+      return true
     }
     this.phase = 'catchup'
+    return false
+  }
 
+  /** Start following the tip. */
+  async follow() {
     // Anchor hash for parent-hash checks above finality.
-    if (!(await this.store.getBlockHash(this.cursor))) {
+    if (!(await this.store.getBlockHash(this.id, this.cursor))) {
       const h = await this.header(this.cursor)
-      await this.store.putBlockHash(this.cursor, h.hash)
+      await this.store.putBlockHash(this.id, this.cursor, h.hash)
     }
-
-    // Phase 2 + 3: catch up and follow the tip.
     this.watcher = new HeadWatcher(this.rpc, this.cfg.ws, (h) => this.enqueueHead(h), {
       pollingIntervalMs: this.cfg.pollingIntervalMs,
       staleAfterMs: this.cfg.wsStaleAfterMs ?? 60_000,
-      log: this.log,
+      log: (m) => this.log(m),
     })
     this.watcher.start()
   }
 
-  /** Stop indexing and release this process's lease on its tables (the database stays open for reads). */
-  async stop() {
-    this.stopped = true
+  stop() {
     if (this.phase !== 'failed') this.phase = 'stopped'
     this.watcher?.stop()
-    this.server?.stop(true)
-    await this._store?.release()
-  }
-  /** stop() and close the database connection. Call on SIGTERM. */
-  async close() {
-    await this.stop()
-    await this._store?.close()
   }
 
-  /** Make this instance the one readers see (swap views), then drop old builds. */
-  private async goLive() {
-    if (this.superseded || this.store.liveBuild === this.store.id) return
-    const prev = this.store.liveBuild
-    if (!(await this.store.publish())) {
-      this.superseded = true
-      return this.log(`not taking the views: newer instance ${this.store.liveBuild} is live`)
-    }
-    const dropped = await this.store.pruneBuilds(this.cfg.keepBuilds ?? 1)
-    this.log(`instance ${this.store.id} is live${prev ? ` (replaced ${prev})` : ''}${dropped.length ? `; dropped old builds ${dropped.join(', ')}` : ''}`)
-  }
-
-  // ---------------------------------------------------------------- health
-
-  status(): IndexerStatus {
+  status(readiness: IndexerConfig['readiness'] = {}): ChainStatus {
     const head = this.lastHead?.number
     const lag = head === undefined ? null : Number(head > this.cursor ? head - this.cursor : 0n)
     const age = this.lastHead ? Date.now() - this.lastHead.at : null
-    const r = this.cfg.readiness ?? {}
-    const live = !!this._store && this._store.liveBuild === this._store.id
     const ready =
-      live &&
-      (this.phase === 'stopped' && this.cfg.stopAtBlock !== undefined
-        ? this.cursor >= BigInt(this.cfg.stopAtBlock)
-        : this.phase === 'live' && lag !== null && lag <= (r.maxLagBlocks ?? 20) && age !== null && age <= (r.maxHeadAgeMs ?? 60_000))
+      this.phase === 'stopped' && this.stopAt !== undefined
+        ? this.cursor >= this.stopAt
+        : this.phase === 'live' && lag !== null && lag <= (readiness.maxLagBlocks ?? 20) && age !== null && age <= (readiness.maxHeadAgeMs ?? 60_000)
     return {
-      build: this.buildId,
-      instance: this._store?.id ?? null,
-      liveBuild: this._store?.liveBuild ?? null,
+      id: this.id,
       phase: this.phase,
       ready,
       cursor: String(this.cursor),
       head: head === undefined ? null : String(head),
       lagBlocks: lag,
       lastHeadAgeMs: age,
-      finalized: String(this._store?.finalized ?? 0n),
+      finalized: String(this.finalized),
       headMode: this.watcher?.mode ?? null,
       rpcRequests: this.totalRequests(),
       lastError: this.lastError ?? null,
     }
   }
 
-  /**
-   * GET /health  200 while the process is up and the database is readable (use for volume-backed deploys).
-   * GET /ready   200 once this build is live and at the chain head (use for zero-downtime deploys).
-   * GET /status  JSON status. Returns undefined for other paths so it can be mounted in any router.
-   */
-  async fetch(req: Request): Promise<Response | undefined> {
-    const path = new URL(req.url).pathname
-    if (path !== '/health' && path !== '/ready' && path !== '/status') return undefined
-    const st = this.status()
-    if (path === '/status') return Response.json(st)
-    if (path === '/ready') return Response.json(st, { status: st.ready ? 200 : 503 })
-    let dbOk = !this._store && this.phase === 'starting'
-    if (this._store) dbOk = await this._store.ping().then(() => true, () => false)
-    const ok = dbOk && this.phase !== 'failed'
-    return Response.json({ ok, phase: st.phase, build: st.build, instance: st.instance, liveBuild: st.liveBuild }, { status: ok ? 200 : 503 })
-  }
-
-  /** Serve /health, /ready and /status (plus an optional fallback handler). Call before start(). */
-  serve(opts: { port?: number; hostname?: string; fallback?: (req: Request) => Response | Promise<Response> } = {}) {
-    this.server = Bun.serve({
-      port: opts.port ?? Number(process.env.PORT ?? 42069),
-      hostname: opts.hostname,
-      fetch: async (req) => (await this.fetch(req)) ?? (await opts.fallback?.(req)) ?? new Response('not found', { status: 404 }),
-    })
-    this.log(`health server on :${this.server.port}`)
-    return this.server
-  }
-
-  get headMode() {
-    return this.watcher?.mode
-  }
-  get currentBlock() {
-    return this.cursor
+  totalRequests() {
+    return Object.values(this.rpc.stats.requests).reduce((a, b) => a + b, 0)
   }
 
   private async fetchFinalized(): Promise<bigint> {
@@ -512,7 +481,6 @@ export class Indexer {
   /** Scan logs for factory events, register children, and fetch child logs missing from `fetchedAddrs`. */
   private async resolveChildren(logs: RawLog[], from: bigint, to: bigint, fetchedAddrs: Set<string>, byHash?: `0x${string}`) {
     await this.registerChildren(logs)
-    // Children discovered by earlier chunks after this chunk's request was sent, or in this chunk itself.
     const { addresses, topics } = this.filterFor(from, to)
     const missing = addresses.filter((a) => !fetchedAddrs.has(a))
     if (missing.length === 0) return logs
@@ -522,37 +490,53 @@ export class Indexer {
     return [...logs, ...extra]
   }
 
-  /** Register factory children created by `logs`. */
   private async registerChildren(logs: RawLog[]) {
     for (const l of logs) {
       for (const f of this.factories.get(l.address.toLowerCase()) ?? []) {
         if (l.topics[0] !== f.selector) continue
         const { args } = decodeEventLog({ abi: [f.event], topics: l.topics as any, data: l.data }) as any
         const child = String(args[f.parameter]).toLowerCase()
-        if (this.addChild(child, f.contract, BigInt(l.blockNumber))) {
-          await this.store.putChild(child, f.contract, BigInt(l.blockNumber))
-        }
+        if (this.addChild(child, f.contract, BigInt(l.blockNumber))) await this.store.putChild(this.id, child, f.contract, BigInt(l.blockNumber))
       }
     }
   }
 
   // ---------------------------------------------------------------- processing
 
-  private async ensureTimestamps(logs: RawLog[]) {
-    const need = [...new Set(logs.filter((l) => !l.blockTimestamp).map((l) => l.blockNumber))]
+  /**
+   * Fill in block timestamps. A `blockTimestamp` field on logs (some providers add it)
+   * is trusted only after it matched a real block header once.
+   */
+  private async ensureTimestamps(all: RawLog[]) {
+    const logs = all.filter((l) => !l.tsTrusted)
+    if (logs.length === 0) return
+    if (this.trustTimestamps === undefined) {
+      const sample = logs.find((l) => l.blockTimestamp)
+      if (!sample) this.trustTimestamps = false
+      else {
+        const h = await this.header(BigInt(sample.blockNumber))
+        this.trustTimestamps = h.hash === sample.blockHash && BigInt(h.timestamp) === BigInt(sample.blockTimestamp!)
+        this.log(this.trustTimestamps ? 'using blockTimestamp from logs (verified against a block header)' : 'log blockTimestamp did not match the block; fetching headers for timestamps')
+      }
+    }
+    const need = [...new Set(logs.filter((l) => !this.trustTimestamps || !l.blockTimestamp).map((l) => l.blockNumber))]
     if (need.length === 0) return
     const hs = await this.rpc.batch<RawHeader>(need.map((n) => ({ method: 'eth_getBlockByNumber', params: [n, false] })))
-    const ts = new Map(hs.map((h, i) => [need[i], h instanceof RpcError ? undefined : h.timestamp]))
-    for (const l of logs) l.blockTimestamp ??= ts.get(l.blockNumber)
+    const byNum = new Map(hs.map((h, i) => [need[i], h instanceof RpcError ? undefined : h]))
+    for (const l of logs) {
+      const h = byNum.get(l.blockNumber)
+      if (!h) continue
+      if (h.hash !== l.blockHash) throw new RpcError(`block ${BigInt(l.blockNumber)} hash changed while fetching timestamps`, -1, "eth_getBlockByNumber")
+      l.blockTimestamp = h.timestamp
+    }
   }
 
   /**
-   * Apply logs for blocks (from, to] atomically and advance the cursor to `to`.
+   * Apply logs for blocks (cursor, to] as one unit of work and advance the cursor to `to`.
    * `hashes` are block hashes to remember (for reorg detection) in the same transaction.
    */
   private async applyRange(to: bigint, logs: RawLog[], hashes: [bigint, string][], cacheLogs = true) {
     logs.sort((a, b) => (BigInt(a.blockNumber) === BigInt(b.blockNumber) ? Number(a.logIndex) - Number(b.logIndex) : BigInt(a.blockNumber) < BigInt(b.blockNumber) ? -1 : 1))
-    // Dedupe (same log may come from overlapping child fetches).
     const seen = new Set<string>()
     logs = logs.filter((l) => {
       const k = `${l.blockNumber}:${l.logIndex}`
@@ -561,79 +545,83 @@ export class Indexer {
       return true
     })
     await this.ensureTimestamps(logs)
-    const s = this.store
-    s.begin()
     try {
-      for (const l of logs) {
-        if (l.removed) throw new Error('received removed log')
-        const block = BigInt(l.blockNumber)
-        s.currentBlock = block
-        for (const src of this.sources.get(l.address.toLowerCase()) ?? []) {
-          if (block < src.start || block > src.end) continue
-          const abiEvent = src.selectors.get(l.topics[0]!)
-          if (!abiEvent) continue
-          const key = `${src.contract}:${abiEvent.name}`
-          const handlers = this.handlers.get(key)
-          if (!handlers) continue
-          const { args } = decodeEventLog({ abi: [abiEvent], topics: l.topics as any, data: l.data, strict: true }) as any
-          const event: IndexedEvent = {
-            id: `${block}-${Number(l.logIndex)}`,
-            name: abiEvent.name,
-            contract: src.contract,
-            args,
-            log: { address: l.address as Address, logIndex: Number(l.logIndex), topics: l.topics, data: l.data },
-            block: { number: block, hash: l.blockHash, timestamp: BigInt(l.blockTimestamp!) },
-            transaction: { hash: l.transactionHash },
+      await this.ix.lock.run(async () => {
+        const s = this.store
+        s.begin(this.id, this.finalized)
+        try {
+          for (const l of logs) {
+            if (l.removed) throw new Error('received removed log')
+            const block = BigInt(l.blockNumber)
+            s.currentBlock = block
+            for (const src of this.sources.get(l.address.toLowerCase()) ?? []) {
+              if (block < src.start || block > src.end) continue
+              const abiEvent = src.selectors.get(l.topics[0]!)
+              if (!abiEvent) continue
+              const handlers = this.ix.handlersFor(`${src.contract}:${abiEvent.name}`)
+              if (!handlers) continue
+              const { args } = decodeEventLog({ abi: [abiEvent], topics: l.topics as any, data: l.data, strict: true }) as any
+              const event: IndexedEvent = {
+                id: `${this.id}-${block}-${Number(l.logIndex)}`,
+                name: abiEvent.name,
+                contract: src.contract,
+                args,
+                log: { address: l.address as Address, logIndex: Number(l.logIndex), topics: l.topics, data: l.data },
+                block: { number: block, hash: l.blockHash, timestamp: BigInt(l.blockTimestamp!) },
+                transaction: { hash: l.transactionHash },
+              }
+              const ctx: HandlerContext = { event, chain: { name: this.name, id: this.id }, db: s, client: { readContract: (p: any) => this.readContract(p, event.block) } as ReadClient }
+              for (const h of handlers) await h(ctx)
+              this.metrics.logs++
+            }
+            if (cacheLogs) s.putLog(toLogRow(l))
           }
-          const ctx: HandlerContext = { event, db: s, client: { readContract: (p) => this.readContract(p, event) } }
-          for (const h of handlers) await h(ctx)
-          this.metrics.logs++
+          for (const [n, h] of hashes) await s.putBlockHash(this.id, n, h)
+          // The part of this range at or below finality is now complete in the shared log cache.
+          const fin = to < this.finalized ? to : this.finalized
+          const cachedTo = s.getCachedTo(this.id)
+          if (fin > this.cursor && (cachedTo === undefined || cachedTo >= this.cursor)) {
+            await s.extendCoverage(this.id, this.filters(), this.cursor + 1n, fin)
+            await s.setCachedTo(this.id, fin)
+          }
+          await s.setCursor(this.id, to)
+          await s.commit()
+          this.cursor = to
+        } catch (e) {
+          s.rollback()
+          throw e
         }
-        if (cacheLogs) s.putLog(toLogRow(l))
-      }
-      for (const [n, h] of hashes) await s.putBlockHash(n, h)
-      // The part of this range at or below finality is now complete in the shared log cache.
-      const fin = to < s.finalized ? to : s.finalized
-      if (fin > this.cursor && (s.cachedTo === undefined || s.cachedTo >= this.cursor)) {
-        await s.extendCoverage(this.filters(), this.cursor + 1n, fin)
-        await s.setCachedTo(fin)
-      }
-      await s.setCursor(to)
-      await s.commit()
-      this.cursor = to
+      })
     } catch (e) {
-      s.rollback()
       // In-memory child registrations from this range may now be ahead of the DB; rebuild.
-      await this.buildSources()
+      await this.reloadSources()
       throw e
     }
   }
 
   private async runSetup(block: bigint) {
-    const s = this.store
-    const pinned = { number: block, hash: undefined as any }
-    s.begin()
-    try {
-      s.currentBlock = block
-      await this.setupFn!({
-        db: s,
-        block,
-        client: { readContract: (p) => this.readContract({ ...p, blockNumber: p.blockNumber ?? block }, { block: pinned } as any) },
-      })
-      await s.setCursor(block)
-      await s.commit()
-      this.log(`setup ran at block ${block}`)
-    } catch (e) {
-      s.rollback()
-      throw e
-    }
+    const pinned = { number: block, hash: undefined as any, timestamp: 0n }
+    await this.ix.lock.run(async () => {
+      const s = this.store
+      s.begin(this.id, this.finalized)
+      try {
+        s.currentBlock = block
+        await this.ix.setupFn!({ chain: { name: this.name, id: this.id }, db: s, block, client: { readContract: (p: any) => this.readContract({ ...p, blockNumber: p.blockNumber ?? block }, pinned) } as ReadClient })
+        await s.setCursor(this.id, block)
+        await s.commit()
+      } catch (e) {
+        s.rollback()
+        throw e
+      }
+    })
+    this.log(`setup ran at block ${block}`)
   }
 
-  private async readContract(p: { abi: Abi; address: Address; functionName: string; args?: readonly unknown[]; blockNumber?: bigint }, event: IndexedEvent) {
+  private async readContract(p: { abi: Abi; address: Address; functionName: string; args?: readonly unknown[]; blockNumber?: bigint }, at: IndexedEvent['block']) {
     const data = encodeFunctionData({ abi: p.abi, functionName: p.functionName, args: p.args as any })
     // Pin to the exact block hash being processed so a reorg can't mix state from two forks.
-    const blockTag = event.block.hash && (p.blockNumber === undefined || p.blockNumber === event.block.number) ? { blockHash: event.block.hash } : hex(p.blockNumber!)
-    const key = `call:${JSON.stringify(blockTag)}:${p.address.toLowerCase()}:${data}`
+    const blockTag = at.hash && (p.blockNumber === undefined || p.blockNumber === at.number) ? { blockHash: at.hash } : hex(p.blockNumber ?? at.number)
+    const key = `call:${this.id}:${JSON.stringify(blockTag)}:${p.address.toLowerCase()}:${data}`
     let result = await this.store.rpcCacheGet(key)
     if (result === undefined) {
       result = await this.rpc.request<string>('eth_call', [{ to: p.address, data }, blockTag])
@@ -660,6 +648,7 @@ export class Indexer {
         const addrs = new Set(filter.addresses)
         const item: (typeof queue)[number] = { p: undefined as any }
         item.p = this.getLogs(f, t, filter.addresses, filter.topics).then((logs) => (item.done = { from: f, to: t, logs, addrs }))
+        item.p.catch(() => {}) // surfaced when awaited
         queue.push(item)
         next = t + 1n
       }
@@ -679,16 +668,12 @@ export class Indexer {
     }
   }
 
-  totalRequests() {
-    return Object.values(this.rpc.stats.requests).reduce((a, b) => a + b, 0)
-  }
-
   // ---------------------------------------------------------------- phase 2: verified catch-up
 
   /**
-   * Range fetch above finality. The range end's hash is read before and after
-   * the log fetch, and every log's blockHash must match the canonical header.
-   * Anything inconsistent (reorg in flight) is retried.
+   * Range fetch above finality. The range end's hash is read before and after the
+   * log fetch, and every log's blockHash must match the canonical header. Anything
+   * inconsistent (reorg in flight) is retried.
    */
   private async catchUp(from: bigint, to: bigint): Promise<'ok' | 'reorg'> {
     let f = from
@@ -702,11 +687,9 @@ export class Indexer {
         const hs = await this.rpc.batch<RawHeader>(blocks.map((b) => ({ method: 'eth_getBlockByNumber', params: [hex(b), false] })))
         const byNum = new Map<bigint, RawHeader>()
         hs.forEach((h, i) => { if (!(h instanceof RpcError) && h) byNum.set(blocks[i]!, h) })
-        const parent = await this.store.getBlockHash(f - 1n)
+        const parent = await this.store.getBlockHash(this.id, f - 1n)
         if (parent && byNum.get(f) && byNum.get(f)!.parentHash !== parent) return 'reorg'
-        const consistent =
-          byNum.get(t)?.hash === endBefore.hash &&
-          logs.every((l) => byNum.get(BigInt(l.blockNumber))?.hash === l.blockHash)
+        const consistent = byNum.get(t)?.hash === endBefore.hash && logs.every((l) => byNum.get(BigInt(l.blockNumber))?.hash === l.blockHash)
         if (!consistent) {
           if (attempt >= 5) throw new Error(`catch-up ${f}-${t}: chain kept changing during fetch`)
           this.log(`catch-up ${f}-${t}: inconsistent view (reorg in flight?), retrying`)
@@ -714,6 +697,10 @@ export class Indexer {
           continue
         }
         logs = await this.resolveChildren(logs, f, t, new Set(filter.addresses))
+        for (const l of logs) {
+          const h = byNum.get(BigInt(l.blockNumber))
+          if (h) { l.blockTimestamp = h.timestamp; l.tsTrusted = true }
+        }
         const hashes: [bigint, string][] = [...byNum].map(([n, h]) => [n, h.hash])
         await this.applyRange(t, logs, hashes)
         break
@@ -745,6 +732,11 @@ export class Indexer {
         } catch (e) {
           this.lastError = (e as Error).message
           this.log(`error at head ${BigInt(h.number)}: ${(e as Error).message}; will retry on next head`)
+          if (/reorg deeper than finalized/.test(this.lastError)) {
+            this.phase = 'failed'
+            this.ix.fail(e as Error)
+            return
+          }
           await sleep(1000)
         }
       }
@@ -757,11 +749,11 @@ export class Indexer {
     if (Date.now() - this.lastFinalityCheck < (this.cfg.finalityCheckIntervalMs ?? 60_000)) return
     this.lastFinalityCheck = Date.now()
     const f = await this.fetchFinalized()
-    if (f > this.store.finalized) {
-      this.store.finalized = f
+    if (f > this.finalized) {
+      this.finalized = f
       const upTo = f < this.cursor ? f : this.cursor
-      await this.store.promote(upTo, this.filters())
-      await this.store.pruneFinalized(upTo)
+      await this.store.promote(this.id, upTo, this.filters())
+      await this.store.pruneFinalized(this.id, upTo)
     }
   }
 
@@ -769,10 +761,9 @@ export class Indexer {
   private async handleHead(head: RawHeader) {
     for (let i = 0; i < 10; i++) {
       if ((await this.syncToHead(head)) !== 'reorg') {
-        // First time at the head: swap the views to this instance (once per process).
         if (this.cursor >= BigInt(head.number) && this.phase !== 'live') {
-          await this.goLive()
           this.phase = 'live'
+          await this.ix.chainLive()
         }
         return
       }
@@ -788,7 +779,7 @@ export class Indexer {
     const headNum = BigInt(head.number)
 
     if (headNum <= this.cursor) {
-      const known = await this.store.getBlockHash(headNum)
+      const known = await this.store.getBlockHash(this.id, headNum)
       return known && known !== head.hash ? 'reorg' : 'ok'
     }
 
@@ -802,13 +793,12 @@ export class Indexer {
     const nums: bigint[] = []
     for (let n = this.cursor + 1n; n < headNum; n++) nums.push(n)
     const fetched = await this.rpc.batch<RawHeader>(nums.map((n) => ({ method: 'eth_getBlockByNumber', params: [hex(n), false] })))
-    const headers = [...fetched, head]
-    for (const h of headers) {
+    for (const h of [...fetched, head]) {
       if (h instanceof RpcError || !h) throw new Error('missing header while following tip')
       if (this.stopped) return 'ok'
       const n = BigInt(h.number)
       if (n !== this.cursor + 1n) continue
-      const parent = await this.store.getBlockHash(this.cursor)
+      const parent = await this.store.getBlockHash(this.id, this.cursor)
       if (parent !== undefined && h.parentHash !== parent) return 'reorg'
 
       const { addresses, topics } = this.filterFor(n, n)
@@ -821,7 +811,7 @@ export class Indexer {
       } else {
         this.metrics.tipBlocksSkippedByBloom++
       }
-      for (const l of logs) l.blockTimestamp ??= h.timestamp
+      for (const l of logs) { l.blockTimestamp = h.timestamp; l.tsTrusted = true }
       await this.applyRange(n, logs, [[n, h.hash]])
     }
     return 'ok'
@@ -832,7 +822,7 @@ export class Indexer {
     let ancestor: bigint | undefined
     let from = this.cursor
     while (ancestor === undefined) {
-      const cps = await this.store.checkpointsBelow(from, 50)
+      const cps = await this.store.checkpointsBelow(this.id, from, 50)
       if (cps.length === 0) break
       const hs = await this.rpc.batch<RawHeader>(cps.map((c) => ({ method: 'eth_getBlockByNumber', params: [hex(c.number), false] })))
       for (let i = 0; i < cps.length; i++) {
@@ -844,41 +834,38 @@ export class Indexer {
       }
       from = cps[cps.length - 1]!.number - 1n
     }
-    if (ancestor === undefined || ancestor < this.store.finalized) {
-      throw new Error(`reorg deeper than finalized block ${this.store.finalized}; refusing to continue with possibly inconsistent data`)
+    if (ancestor === undefined || ancestor < this.finalized) {
+      throw new Error(`reorg deeper than finalized block ${this.finalized}; refusing to continue with possibly inconsistent data`)
     }
-    const reverted = await this.store.revertTo(ancestor)
+    const target = ancestor
+    const reverted = await this.ix.lock.run(() => this.store.revertTo(this.id, target))
     this.metrics.reorgs++
     this.metrics.revertedWrites += reverted
-    this.log(`reorg: reverted ${this.cursor - ancestor} blocks (${reverted} writes) to ${ancestor}`)
-    this.cursor = ancestor
-    await this.buildSources()
+    this.log(`reorg: reverted ${this.cursor - target} blocks (${reverted} writes) to ${target}`)
+    this.cursor = target
+    await this.reloadSources()
   }
 
-  // ---------------------------------------------------------------- reindex
+  // ---------------------------------------------------------------- reindex & replay
 
-  /** Rebuild all derived tables from the raw-log cache. eth_call results come from cache; no RPC needed. */
-  async reindex() {
-    const s = this.store
-    await this.buildSources()
-    await s.truncate()
+  /** Replay this chain's cached logs into freshly truncated tables (no RPC). */
+  async reindexReplay() {
+    await this.reloadSources()
     const to = this.cursor
-    const cached = s.cachedTo !== undefined && s.cachedTo < to ? s.cachedTo : to
-    const logs = [...(await s.logsBetween(-1n, cached)), ...(await s.pendingLogs(to))].map(rowToLog)
-    // Undo entries are re-recorded for blocks above finality, so reorgs stay revertible.
+    const cached = this.store.getCachedTo(this.id)
+    const upTo = cached !== undefined && cached < to ? cached : to
+    const logs = [...(await this.store.logsBetween(this.id, -1n, upTo)), ...(await this.store.pendingLogs(this.id, to))].map(rowToLog)
     await this.applyRange(to, logs, [], false)
   }
 
-  // ---------------------------------------------------------------- build replay
-
   /**
-   * Bring this build up to `limit` (at most finalized) from the shared log cache:
-   * fetch only the (address, topic0) spans the cache doesn't cover yet, then
-   * replay cached logs through the handlers. Cached eth_call results are reused,
-   * so an unchanged-filters rebuild costs no RPC at all.
+   * Bring this chain up to `limit` (at most finalized) from the shared log cache:
+   * fetch only the (address, topic0) spans the cache doesn't cover yet, then replay
+   * cached logs through the handlers. Cached eth_call results are reused, so an
+   * unchanged-filters rebuild costs no RPC at all.
    */
   private async replayFromCache(limit: bigint) {
-    const cached = await this.store.maxCoverage()
+    const cached = await this.store.maxCoverage(this.id)
     if (cached === undefined) return
     const X = cached < limit ? cached : limit
     if (X <= this.cursor) return
@@ -889,7 +876,7 @@ export class Indexer {
     // Factory children may come from factory logs that were just fetched; register them, then fill their gaps too.
     for (const [address, fs] of this.factories) {
       for (const f of fs) {
-        const rows = await this.store.logsByAddress(address, f.start, X)
+        const rows = await this.store.logsByAddress(this.id, address, f.start, X)
         await this.registerChildren(rows.map(rowToLog).filter((l) => l.topics[0] === f.selector))
       }
     }
@@ -897,14 +884,14 @@ export class Indexer {
 
     let b = this.cursor
     while (b < X && !this.stopped) {
-      const next = await this.store.nthLogBlock(b, X, 5000)
+      const next = await this.store.nthLogBlock(this.id, b, X, 5000)
       let end = next !== undefined ? next - 1n : X
       if (end <= b) end = next! // one block with > 5000 logs
-      const logs = (await this.store.logsBetween(b, end)).map(rowToLog)
+      const logs = (await this.store.logsBetween(this.id, b, end)).map(rowToLog)
       await this.applyRange(end, logs, [], false)
       b = end
     }
-    this.log(`replayed build ${this.buildId} from cache to block ${X} in ${((Date.now() - t0) / 1000).toFixed(1)}s (${this.totalRequests() - rpc0} rpc requests for uncached spans)`)
+    this.log(`replayed from cache to block ${X} in ${((Date.now() - t0) / 1000).toFixed(1)}s (${this.totalRequests() - rpc0} rpc requests for uncached spans)`)
   }
 
   /** Fetch into the cache every span in [filter.from, X] the coverage table doesn't vouch for. */
@@ -913,7 +900,7 @@ export class Indexer {
     for (const f of this.filters()) {
       const lo = f.from, hi = f.to < X ? f.to : X
       if (lo > hi) continue
-      const cov = await this.store.getCoverage(f.key)
+      const cov = await this.store.getCoverage(this.id, f.key)
       const gaps: [bigint, bigint][] = !cov || cov.to < lo || cov.from > hi ? [[lo, hi]] : []
       if (cov && gaps.length === 0) {
         if (lo < cov.from) gaps.push([lo, cov.from - 1n])
@@ -932,22 +919,232 @@ export class Indexer {
         const t = f + BigInt(this.rangeEstimate) - 1n > g.to ? g.to : f + BigInt(this.rangeEstimate) - 1n
         const logs = await this.getLogs(f, t, [...g.addresses], [...g.topics])
         await this.ensureTimestamps(logs)
-        await this.store.cacheLogs(logs.map(toLogRow))
+        await this.store.cacheLogs(this.id, logs.map(toLogRow))
         f = t + 1n
       }
-      await this.store.mergeCoverageNow(g.filters, g.from, g.to)
+      await this.store.extendCoverage(this.id, g.filters, g.from, g.to)
     }
   }
 }
 
+// ---------------------------------------------------------------- Indexer
+
+export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfig>, Ch extends Record<string, ChainConfig> = Record<string, ChainConfig>> {
+  private _store?: Store<S>
+  readonly chains: Record<string, ChainSync>
+  readonly contracts: Record<string, ContractConfig>
+  readonly lock = new Mutex()
+  readonly log: (msg: string) => void
+  setupFn?: SetupFn<S>
+  private cfg: IndexerConfig<S, C, Ch>
+  private handlers = new Map<string, Handler<any, any, any>[]>()
+  private _buildId?: string
+  private phase: Phase = 'starting'
+  private lastError?: string
+  private stopped = false
+  private superseded = false
+  private server?: ReturnType<typeof Bun.serve>
+
+  constructor(config: IndexerConfig<S, C, Ch>) {
+    this.cfg = config
+    this.contracts = config.contracts as Record<string, ContractConfig>
+    this.log = config.log ?? ((m) => console.log(`[indexer] ${m}`))
+    for (const [name, c] of Object.entries(this.contracts)) {
+      const chains = typeof c.chain === 'string' ? [c.chain] : Object.keys(c.chain)
+      for (const ch of chains) if (!config.chains[ch]) throw new Error(`contract ${name} references unknown chain ${ch}`)
+    }
+    const ids = Object.values(config.chains).map((c) => c.id)
+    if (new Set(ids).size !== ids.length) throw new Error('two chains share a chain id')
+    this.chains = Object.fromEntries(Object.entries(config.chains).map(([n, c]) => [n, new ChainSync(n, c, this)]))
+  }
+
+  /** Opened by start(), once handlers are registered (they are part of the build id). */
+  get store(): Store<S> {
+    if (!this._store) throw new Error('store is opened by start()')
+    return this._store
+  }
+  /** Typed query builder over the public views (the live instance's data). Available after start(). */
+  get db(): Kysely<Database<S>> {
+    return this.store.reader
+  }
+  /** Hash of schema + chains + contract config + handler code. Each build gets its own tables. */
+  get buildId(): string {
+    return (this._buildId ??= this.fingerprint().slice(2, 12))
+  }
+  get isStopped() {
+    return this.stopped
+  }
+
+  on<const K extends EventKey<C>>(key: K, handler: Handler<S, EventArgs<AbiOf<C, K>, EventOf<K>>, EventOf<K>>) {
+    const [contract, event] = (key as string).split(':')
+    const c = this.contracts[contract!]
+    if (!c) throw new Error(`unknown contract ${contract}`)
+    if (!c.abi.some((i) => i.type === 'event' && i.name === event)) throw new Error(`event ${event} not in ${contract} abi`)
+    this.handlers.set(key, [...(this.handlers.get(key) ?? []), handler as Handler<any, any, any>])
+    return this
+  }
+  hasHandler(key: string) {
+    return this.handlers.has(key)
+  }
+  handlersFor(key: string) {
+    return this.handlers.get(key)
+  }
+
+  /** Seed state at each chain's start block (e.g. when not indexing from deployment). */
+  setup(fn: SetupFn<S>) {
+    this.setupFn = fn
+    return this
+  }
+
+  private fingerprint() {
+    const handlers = [...this.handlers].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, hs]) => [k, hs.map((h) => h.toString())])
+    const schema = Object.fromEntries(Object.entries(this.cfg.schema).map(([n, t]) => [n, { c: Object.entries(t.columns).map(([c, col]) => [c, col.kind, col.isNotNull]), pk: t.primaryKey, i: t.indexes }]))
+    const chains = Object.entries(this.chains).map(([n, c]) => [n, c.fingerprint()])
+    return keccak256(toHex(JSON.stringify({ chains, schema, handlers, setup: this.setupFn?.toString(), version: this.cfg.version })))
+  }
+
+  // ---------------------------------------------------------------- lifecycle
+
+  async start() {
+    try {
+      await this.run()
+    } catch (e) {
+      this.fail(e as Error)
+      throw e
+    }
+  }
+
+  /** Mark the indexer failed (health 503) and stop all chains. */
+  fail(e: Error) {
+    this.phase = 'failed'
+    this.lastError = e.message
+    this.stopped = true
+    for (const c of Object.values(this.chains)) c.watcher?.stop()
+  }
+
+  private async run() {
+    this._store ??= await Store.open(this.cfg.database, this.cfg.schema, { buildHash: this.buildId, pgSchema: this.cfg.databaseSchema, leaseMs: this.cfg.leaseMs, maxCacheRows: this.cfg.maxCacheRows, log: this.log })
+    const prevLive = this.store.liveBuild
+    const inst = this.store.id !== this.buildId ? ` as instance ${this.store.id} (another process holds ${this.buildId})` : ''
+    this.log(`build ${this.buildId}${inst}${prevLive && prevLive !== this.store.id ? `; live instance ${prevLive} keeps serving until this one catches up` : ''}`)
+    const chains = Object.values(this.chains).filter((c) => c.hasContracts)
+    if (chains.length === 0) throw new Error('no contracts configured')
+    await Promise.all(chains.map((c) => c.prepare()))
+    this.phase = 'backfill'
+    const done = await Promise.all(chains.map((c) => c.backfillPhase()))
+    if (this.stopped) return
+    if (done.every(Boolean)) {
+      await this.goLive()
+      this.phase = 'stopped'
+      return
+    }
+    this.phase = 'catchup'
+    await Promise.all(chains.filter((_, i) => !done[i]).map((c) => c.follow()))
+  }
+
+  /** Called when a chain first reaches its head. Swaps the views once every chain is there. */
+  async chainLive() {
+    const chains = Object.values(this.chains).filter((c) => c.hasContracts)
+    if (!chains.every((c) => c.isLive)) return
+    await this.goLive()
+    if (this.phase !== 'failed') this.phase = 'live'
+  }
+
+  /** Stop indexing and release this process's lease on its tables (the database stays open for reads). */
+  async stop() {
+    this.stopped = true
+    if (this.phase !== 'failed') this.phase = 'stopped'
+    for (const c of Object.values(this.chains)) c.stop()
+    this.server?.stop(true)
+    await this._store?.release()
+  }
+  /** stop() and close the database connection. Call on SIGTERM. */
+  async close() {
+    await this.stop()
+    await this._store?.close()
+  }
+
+  /** Make this instance the one readers see (swap views), then drop old builds. */
+  private async goLive() {
+    if (this.superseded || this.store.liveBuild === this.store.id) return
+    const prev = this.store.liveBuild
+    if (!(await this.store.publish())) {
+      this.superseded = true
+      return this.log(`not taking the views: newer instance ${this.store.liveBuild} is live`)
+    }
+    const dropped = await this.store.pruneBuilds(this.cfg.keepBuilds ?? 1)
+    this.log(`instance ${this.store.id} is live${prev ? ` (replaced ${prev})` : ''}${dropped.length ? `; dropped old builds ${dropped.join(', ')}` : ''}`)
+  }
+
+  /** Rebuild this instance's tables from the raw-log cache (no RPC). Call after start(). */
+  async reindex() {
+    await this.lock.run(() => this.store.truncate())
+    for (const c of Object.values(this.chains).filter((c) => c.hasContracts)) await c.reindexReplay()
+  }
+
+  // ---------------------------------------------------------------- health
+
+  status(): IndexerStatus {
+    const chains = Object.fromEntries(Object.entries(this.chains).filter(([, c]) => c.hasContracts).map(([n, c]) => [n, c.status(this.cfg.readiness)]))
+    const live = !!this._store && this._store.liveBuild === this._store.id
+    return {
+      build: this.buildId,
+      instance: this._store?.id ?? null,
+      liveBuild: this._store?.liveBuild ?? null,
+      phase: this.phase,
+      ready: live && this.phase !== 'failed' && Object.values(chains).every((c) => c.ready),
+      lastError: this.lastError ?? null,
+      chains,
+    }
+  }
+
+  /**
+   * GET /health  200 while the process is up and the database is readable (use for volume-backed deploys).
+   * GET /ready   200 once this instance is live and every chain is at its head (use for zero-downtime deploys).
+   * GET /status  JSON status. Returns undefined for other paths so it can be mounted in any router.
+   */
+  async fetch(req: Request): Promise<Response | undefined> {
+    const path = new URL(req.url).pathname
+    if (path !== '/health' && path !== '/ready' && path !== '/status') return undefined
+    const st = this.status()
+    if (path === '/status') return Response.json(st)
+    if (path === '/ready') return Response.json(st, { status: st.ready ? 200 : 503 })
+    let dbOk = !this._store && this.phase === 'starting'
+    if (this._store) dbOk = await this._store.ping().then(() => true, () => false)
+    const ok = dbOk && this.phase !== 'failed'
+    return Response.json({ ok, phase: st.phase, build: st.build, instance: st.instance, liveBuild: st.liveBuild, lastError: st.lastError }, { status: ok ? 200 : 503 })
+  }
+
+  /** Serve /health, /ready and /status (plus an optional fallback handler). Call before start(). */
+  serve(opts: { port?: number; hostname?: string; fallback?: (req: Request) => Response | Promise<Response> } = {}) {
+    this.server = Bun.serve({
+      port: opts.port ?? Number(process.env.PORT ?? 42069),
+      hostname: opts.hostname,
+      fetch: async (req) => (await this.fetch(req)) ?? (await opts.fallback?.(req)) ?? new Response('not found', { status: 404 }),
+    })
+    this.log(`health server on :${this.server.port}`)
+    return this.server
+  }
+
+  /** Per-chain sync state (cursor, metrics, head mode). */
+  chain(name: keyof Ch & string) {
+    const c = this.chains[name]
+    if (!c) throw new Error(`unknown chain ${name}`)
+    return { cursor: c.cursor, finalized: c.finalized, headMode: c.watcher?.mode, metrics: c.metrics, rpc: c.rpc, requests: c.totalRequests() }
+  }
+  totalRequests() {
+    return Object.values(this.chains).reduce((a, c) => a + c.totalRequests(), 0)
+  }
+}
+
 function rowToLog(r: LogRow): RawLog {
-  return { address: r.address, topics: r.topics as `0x${string}`[], data: r.data as `0x${string}`, blockNumber: hex(r.block), blockHash: r.blockHash as `0x${string}`, blockTimestamp: hex(r.ts), transactionHash: r.txHash as `0x${string}`, logIndex: hex(BigInt(r.logIndex)) }
+  return { address: r.address, topics: r.topics as `0x${string}`[], data: r.data as `0x${string}`, blockNumber: hex(r.block), blockHash: r.blockHash as `0x${string}`, blockTimestamp: hex(r.ts), transactionHash: r.txHash as `0x${string}`, logIndex: hex(BigInt(r.logIndex)), tsTrusted: true }
 }
 function toLogRow(l: RawLog): LogRow {
   return { block: BigInt(l.blockNumber), logIndex: Number(l.logIndex), blockHash: l.blockHash, ts: BigInt(l.blockTimestamp!), txHash: l.transactionHash, address: l.address.toLowerCase(), topics: l.topics, data: l.data }
 }
 
-export function createIndexer(config: IndexerConfig) {
-  return new Indexer(config)
+export function createIndexer<const S extends Schema, const Ch extends Record<string, ChainConfig>, const C extends Record<string, ContractConfig<Abi, Extract<keyof Ch, string>>>>(config: IndexerConfig<S, C, Ch>) {
+  return new Indexer<S, C, Ch>(config)
 }
 export { redact }

@@ -16,5 +16,12 @@
     "marked": "^17",
     "typescript": "5.9.3",
     "viem": "^2.41.2"
+  },
+  "dependencies": {
+    "kysely": "^0.29.9"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./schema": "./src/schema.ts"
   }
 }

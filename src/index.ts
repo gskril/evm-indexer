@@ -1,4 +1,24 @@
-export { createIndexer, Indexer, type IndexerConfig, type SetupFn, type SetupContext, type ContractConfig, type Handler, type HandlerContext, type IndexedEvent } from './indexer.ts'
-export { Store, type Schema, type TableDef, type ColumnType } from './store.ts'
+export {
+  createIndexer,
+  Indexer,
+  type IndexerConfig,
+  type ChainConfig,
+  type ContractConfig,
+  type ContractPlacement,
+  type SetupFn,
+  type SetupContext,
+  type Handler,
+  type HandlerContext,
+  type IndexedEvent,
+  type EventArgs,
+  type EventKey,
+  type IndexerStatus,
+  type ChainStatus,
+  type ReadClient,
+} from './indexer.ts'
+export { Store, type Db } from './store.ts'
+export * from './schema.ts'
+export { BunPostgresDialect, BunSqliteDialect } from './dialects.ts'
+export { createReader } from './reader.ts'
 export { preflight, PreflightError } from './preflight.ts'
 export { HttpRpc, HeadWatcher, RpcError } from './rpc.ts'
