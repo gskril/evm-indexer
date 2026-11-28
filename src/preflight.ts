@@ -112,15 +112,24 @@ async function findBlockWithTx(rpc: HttpRpc, from: bigint, name: string) {
   throw new PreflightError(`${name}: could not find any transaction near block ${from} to verify archive state`)
 }
 
+/**
+ * A receipt with logs near `block`, to check that eth_getLogs still serves that history.
+ * User txs first (L2 system/deposit txs usually have no logs); looks a few blocks ahead
+ * when the first block has none.
+ */
 async function findReceiptWithLogs(rpc: HttpRpc, block: Block, name: string) {
-  const txs = block.transactions.slice(0, 10)
-  const receipts = await rpc.batch<any>(txs.map((t) => ({ method: 'eth_getTransactionReceipt', params: [t.hash] })))
-  for (let i = 0; i < receipts.length; i++) {
-    const r = receipts[i]
-    if (r instanceof RpcError || r === null) {
-      throw new PreflightError(`${name}: receipt for ${txs[i]!.hash} unavailable (pruned history?)`)
+  let blk: Block | null = block
+  for (let i = 0; i < 5 && blk; i++) {
+    const user = blk.transactions.filter((t) => t.type === undefined || USER_TX_TYPES.has(t.type))
+    const txs = [...user, ...blk.transactions.filter((t) => !user.includes(t))].slice(0, 20)
+    const receipts = await rpc.batch<any>(txs.map((t) => ({ method: 'eth_getTransactionReceipt', params: [t.hash] })))
+    for (let j = 0; j < receipts.length; j++) {
+      const r = receipts[j]
+      if (r instanceof RpcError || r === null) throw new PreflightError(`${name}: receipt for ${txs[j]!.hash} unavailable (pruned history?)`)
+      if (r.logs.length > 0) return { txHash: r.transactionHash, blockNumber: BigInt(r.blockNumber), logCount: r.logs.length }
     }
-    if (r.logs.length > 0) return { txHash: r.transactionHash, blockNumber: BigInt(r.blockNumber), logCount: r.logs.length }
+    const next: Block | null = await rpc.request<Block | null>('eth_getBlockByNumber', [hex(BigInt(blk.number) + 1n), true]).catch(() => null)
+    blk = next
   }
   return undefined
 }
