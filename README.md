@@ -1,64 +1,119 @@
 # evm-indexer (proof of concept)
 
-A small, provider-agnostic EVM event indexer library. It uses only standard
-JSON-RPC (`eth_getLogs`, `eth_getBlockByNumber`, `eth_call`, `eth_subscribe`),
-so any archive endpoint works.
+A small, provider-agnostic EVM event indexer library for Bun. It uses only standard JSON-RPC (`eth_getLogs`, `eth_getBlockByNumber`, `eth_call`, `eth_subscribe`), so any archive endpoint works. It indexes any number of chains into one Postgres or SQLite database, and both the handler and reader APIs are fully typed.
 
 ```ts
+// schema.ts: no runtime dependencies, so your API can import it for typed queries
+import { t, table } from 'evm-indexer/schema'
+
+export const schema = {
+  delegate: table(
+    { chainId: t.int().notNull(), address: t.hex().notNull(), votes: t.bigint().notNull() },
+    { primaryKey: ['chainId', 'address'], indexes: [['chainId', 'votes']] },
+  ),
+  proposal: table({ id: t.bigint().primaryKey(), title: t.text().notNull(), targets: t.json<readonly string[]>().notNull() }),
+}
+```
+
+```ts
+// indexer.ts
 import { createIndexer } from 'evm-indexer'
+import { schema } from './schema'
 
 const indexer = createIndexer({
-  chainId: 324,
-  rpc: [process.env.RPC_1, process.env.RPC_2], // failover order; every endpoint is preflight-checked
-  ws: process.env.WS,                          // optional; http polling is the fallback
+  chains: {
+    mainnet: { id: 1, rpc: [process.env.ETH_RPC_1!, process.env.ETH_RPC_2!], ws: process.env.ETH_WS },
+    zksync: { id: 324, rpc: process.env.ZKSYNC_RPC!, finality: { confirmations: 64 } },
+  },
   database: process.env.DATABASE_URL ?? 'gov.db', // postgres://… in production, or a SQLite file
-  version: '1',                                // optional; bump when a change isn't visible in handler source
-  schema: { account: { primaryKey: 'address', columns: { address: 'hex', votes: 'bigint' }, indexes: [['votes']] } },
+  schema,
   contracts: {
-    Token: { abi, address: '0x…', startBlock: 34572100 },
-    Minter: { abi, startBlock: 53321793, factory: { address: '0x…', event: createdEvent, parameter: 'minterAddress' } },
+    // the same ABI on several chains
+    Token: { abi: tokenAbi, chain: { mainnet: { address: '0x…', startBlock: 13_533_418 }, zksync: { address: '0x…', startBlock: 34_572_100 } } },
+    // one chain; factory children discovered from an event
+    Minter: { abi: minterAbi, chain: 'zksync', startBlock: 53_321_793, factory: { address: '0x…', event: createdEvent, parameter: 'minterAddress' } },
   },
 })
 
-indexer.on('Token:DelegateVotesChanged', async ({ event, db, client }) => {
-  await db.upsert('account', { address: event.args.delegate, votes: event.args.newBalance }, { votes: event.args.newBalance })
+indexer.on('Token:DelegateVotesChanged', async ({ event, db, chain }) => {
+  // event.args is typed from the ABI (declare ABIs `as const`); db calls are typed from the schema
+  await db.upsert('delegate', { chainId: chain.id, address: event.args.delegate, votes: event.args.newVotes }, { votes: event.args.newVotes })
 })
 
-indexer.serve({ port: 42069 })                 // /health, /ready, /status
+indexer.serve({ port: 42069 }) // /health, /ready, /status
 process.on('SIGTERM', () => void indexer.close().then(() => process.exit(0)))
 await indexer.start()
 ```
 
-Consumers read the database directly, through one view per schema entry (`SELECT * FROM account`). Each view points at the live build's tables.
+Consumers read through one view per table (`SELECT * FROM delegate`). Each view points at the live build's tables. See [Typed reads](#typed-reads).
 
-## Storage
+## Typed reads
 
-`database` picks the backend: a `postgres://` URL uses Postgres (Bun's built-in client, no extra dependency); anything else is a SQLite file. Both behave the same and the whole test suite runs against both. On Postgres, `databaseSchema` (default `public`) holds everything, and `bigint` columns are `numeric(78,0)`.
+The schema drives the types end to end. Columns are `t.text()`, `t.hex()` (lowercased `0x…`), `t.bigint()` (uint256-safe), `t.int()`, `t.bool()` and `t.json<T>()`. They are nullable unless marked `.notNull()` or part of the primary key.
 
-The `db` calls are async (`await db.find(...)`). Writes don't hit the database one by one:
-- Handler writes for a chunk are buffered in memory, then flushed together with the raw logs, block hashes and cursor in one transaction. On Postgres each table is written with one `unnest` statement per chunk.
-- Rows stay in an in-memory cache. While a table's cache is complete (the table started empty and nothing has been evicted), a lookup miss means the row doesn't exist, with no query. That covers backfill and rebuilds.
-- `insert` of an existing key fails the chunk, so it's rolled back and nothing partial is written.
-- When commits fall behind fetching, backfill merges ranges that have already arrived into one transaction.
+- **In handlers:** `db.find/insert/upsert/update/delete` only accept known tables, columns, value types and primary-key shapes. `insert` requires every NOT NULL column. `event.args` is typed from the ABI, and `client.readContract` is typed from the ABI and function name.
+- **In the same process:** `indexer.db` is a `Kysely<Database<typeof schema>>` over the views.
+- **From another Bun process:** `createReader(schema, { database, databaseSchema })`.
+- **From Node, Next.js or any Kysely dialect:** import the schema and add the plugin:
+
+  ```ts
+  import { Kysely, PostgresDialect } from 'kysely'
+  import { type Database, IndexerPlugin } from 'evm-indexer/schema'
+  import { schema } from '../indexer/schema'
+
+  const db = new Kysely<Database<typeof schema>>({ dialect: new PostgresDialect({ pool }), plugins: [new IndexerPlugin(schema)] })
+  const top = await db.selectFrom('delegate').selectAll().where('chainId', '=', 1).orderBy('votes', 'desc').limit(10).execute()
+  //    ^? { chainId: number; address: `0x${string}`; votes: bigint }[]
+  ```
+
+  `IndexerPlugin` turns driver values into the schema's types: Postgres `numeric` strings and SQLite fixed-width text become `bigint`, int8 strings become `number`, 0/1 become `boolean`, and JSON text becomes objects. It decodes result columns whose name matches a column of a table in the query. Aliased expressions (`count(*) as n`) come back as the driver returns them.
+- **From a repo that can't import the schema:** `bun scripts/generate-types.ts path/to/schema.ts > db-types.ts` writes a standalone file. It contains the `DB` interface, a `columns` map and its own copy of `IndexerPlugin`, and its only import is `kysely`.
+
+Inside the indexer, the store is built on Kysely too, with dialects on Bun's built-in drivers (`bun:sqlite`, `Bun.SQL`). The only runtime dependency besides `viem` is `kysely`.
+
+## Multiple chains
+
+`chains` maps a name to `{ id, rpc, ws?, finality?, … }`. Tuning options are per chain: block ranges, concurrency, tip distance, polling interval, bloom use, `stopAtBlock`.
+
+- **One database, independent progress.** Each chain has its own sync loop, cursor, finality, undo log and preflight check. They all write to one database, one chunk at a time.
+- **No cross-chain ordering.** Handlers on different chains aren't ordered relative to each other. Ponder's `omnichain` mode works the same way.
+- **Key per-chain data by chain id.** Include `chain.id` in the primary key of any table that more than one chain writes to, as in the example above. A reorg reverts only the reorged chain's writes. If two chains update the same row inside their unfinalized windows, the revert restores that chain's earlier value over the other chain's later write.
+- **Event ids** are `<chainId>-<block>-<logIndex>`, so they're unique across chains.
+- **Readiness.** The views swap, and `/ready` returns 200, only once every chain has reached its head.
 
 ## How it syncs
 
 | Range | Strategy | RPC cost |
 |---|---|---|
-| start → `finalized` | Wide `eth_getLogs` (one call covers every contract and event, using address + topic0 arrays), several in flight, applied in order. No undo log. | ≈ blocks / max range |
+| start → `finalized` | Wide `eth_getLogs`: one call covers every contract and event on the chain, using address + topic0 arrays. Several are in flight, applied in order. No undo log. | ≈ blocks / max range |
 | `finalized` → head−K | Range `eth_getLogs`. The end block's hash is read before and after, and every log's `blockHash` must match the canonical header. Writes go to the undo log. | + 1 header per block that has logs |
 | last K blocks / live | One block at a time from `newHeads`. Each block's parentHash must match the stored hash of the previous block. The `logsBloom` decides whether to call `eth_getLogs({blockHash})` at all. | ~0 per block without matches |
+
+Timestamps come from the `blockTimestamp` field some providers add to logs. The indexer only trusts that field after it has matched a real block header once. Otherwise it fetches the headers of blocks that have logs.
+
+## Storage
+
+`database` picks the backend: a `postgres://` URL means Postgres, anything else is a SQLite file. Both behave the same, and the whole test suite runs against both. On Postgres, `databaseSchema` (default `public`) holds everything, and `bigint` columns are `numeric(78,0)`.
+
+Writes don't hit the database one at a time:
+- **One transaction per chunk.** A chunk's handler writes are buffered in memory, then flushed together with the raw logs, block hashes and cursor in one transaction. On Postgres each table is written with one `unnest` statement per chunk.
+- **Cached reads.** Rows stay in an in-memory cache. While a table's cache is complete (the table started empty and nothing has been evicted), a lookup miss means the row doesn't exist, and no query is made. That covers backfill and rebuilds.
+- **Duplicate inserts fail.** `insert` of an existing key fails the chunk, so the chunk is rolled back and nothing partial is written.
+- **Merged commits.** When commits fall behind fetching, backfill merges ranges that have already arrived into one transaction.
 
 ## Guarantees
 
 - **Atomicity.** A chunk's handler writes, its raw logs and the cursor commit in one transaction. A crash or handler error leaves no partial state.
-- **Several processes, one database.** This is what a zero-downtime deploy does. Each process writes only its own tables, undo log, block hashes and factory children. The shared caches (`_logs`, `_coverage`) only ever receive **finalized** data, so a reorg seen by one process never changes what another reads. Unfinalized logs wait in a per-process pending table and move to the shared cache once finalized.
-- **Reorgs.** Every write above the finalized block records the previous row. On a parent-hash mismatch, the indexer finds the newest stored block hash that is still canonical and reverts all writes after it, newest first. It then re-syncs to the current head. A reorg deeper than finality is a hard error, never silent.
+- **Reorgs.** Every write above the finalized block records the previous row. On a parent-hash mismatch, the indexer finds the newest stored block hash that is still canonical and reverts all of that chain's writes after it, newest first. Then it re-syncs to the current head. A reorg deeper than finality is a hard error, never silent.
+- **Several processes, one database.** This is what a zero-downtime deploy does.
+  - Each process writes only its own tables, undo log, block hashes and factory children.
+  - The shared caches (`_logs`, `_coverage`) only ever receive **finalized** data, so a reorg seen by one process never changes what another reads.
+  - Unfinalized logs wait in a per-process pending table and move to the shared cache once finalized.
 - **Consistent reads.** `client.readContract` inside handlers is pinned to the event's **block hash** (EIP-1898), so a reorg can't mix state from two forks. Results are cached.
-- **Archive preflight.** For every endpoint, before indexing:
+- **Archive preflight.** These checks run for every endpoint of every chain, before indexing:
   - The chain id must match.
   - Every configured contract must have code.
-  - The sender of a transaction in the start block must have a nonce **greater** than that transaction's nonce at that block. A pruned node either errors or returns 0, and both fail.
+  - The sender of a transaction in the start block must have a nonce **greater** than that transaction's nonce at that block. A pruned node either errors or returns 0, and both fail the check.
   - `eth_getLogs` must return a known receipt's logs, which catches pruned log history.
 
   `eth_getCode` alone is not enough: pruned nodes were observed serving bytecode for old blocks.
@@ -67,14 +122,20 @@ The `db` calls are async (`await db.find(...)`). Writes don't hit the database o
 
 ## Versioning (schema or handler changes)
 
-Every build has an id: a hash of the schema, contract config, handler and `setup` source, and the optional `version` string. It works the way Ponder's per-deployment schemas do:
+Every build has an id: a hash of the schema, chains, contract config, handler and `setup` source, and the optional `version` string. It works the way Ponder's per-deployment schemas do:
 
-- **Separate tables per build.** Each build writes to its own tables, `account__<buildId>`. Readers query plain views, `account`, which point at the live build.
+- **Separate tables per build.** Each build writes to its own tables, `delegate__<buildId>`. Readers query plain views, `delegate`, which point at the live build.
 - **The old build keeps serving.** On deploy, a new build starts and the previous build's views keep answering queries.
-- **Rebuilds use the cache, not RPC.** The new build replays the shared raw-log cache through its handlers. It only fetches the (address, topic0) spans that the cache's coverage table doesn't vouch for, and it reuses cached `eth_call` results. If only handler logic changed, the rebuild makes no log requests at all. A new contract or event costs exactly its own span.
-- **Views swap atomically.** Once the new build reaches the chain head, the views move to it in one transaction. Readers never see a half-built table.
-- **Rollback is fast.** The previous build's tables are kept (`keepBuilds`, default 1), so rolling back resumes from its cursor instead of rebuilding.
-- **The same build in two processes can't collide.** A process holds a lease on its tables (a heartbeat in `_builds`, `leaseMs` default 30s). If a redeploy has the same build id, for example only an env var changed, and the old process is still running, the new one takes a fresh table set (`<buildId>r1`) and replays from the cache. `indexer.close()` on SIGTERM releases the lease, so the next start resumes those tables directly.
+- **Rebuilds use the cache, not RPC.**
+  - The new build replays the shared raw-log cache through its handlers.
+  - It only fetches the (chain, address, topic0) spans that the coverage table doesn't vouch for, and it reuses cached `eth_call` results.
+  - If only handler logic changed, the rebuild makes no log requests at all. A new contract or event costs exactly its own span.
+- **Views swap atomically.** Once the new build reaches the head of every chain, the views move to it in one transaction. Readers never see a half-built table.
+- **Rollback is fast.** The previous build's tables are kept (`keepBuilds`, default 1), so rolling back resumes from its cursors instead of rebuilding.
+- **The same build in two processes can't collide.**
+  - A process holds a lease on its tables: a heartbeat in `_builds`, with `leaseMs` defaulting to 30s.
+  - A redeploy can have the same build id, for example when only an env var changed. If the old process is still running, the new one takes a fresh table set (`<buildId>r1`) and replays from the cache.
+  - `indexer.close()` on SIGTERM releases the lease, so the next start resumes those tables directly.
 - **Newest process wins the views.** A process only takes the views if no more recently started process is live, so an old process that is still running can't take them back.
 
 The id hashes handler *source text*. If behaviour changes through something the source doesn't show, bump `version`. Examples: an imported helper, an env var, a closed-over value.
@@ -85,34 +146,38 @@ The id hashes handler *source text*. If behaviour changes through something the 
 
 | Path | 200 when |
 |---|---|
-| `/health` | The process is up and the database is readable. 503 after a fatal error, e.g. preflight failure or a reorg deeper than finality. |
-| `/ready` | This process is live (views point at its tables), within `readiness.maxLagBlocks` of the head (default 20), and a head arrived within `readiness.maxHeadAgeMs` (default 60s). |
-| `/status` | Always 200. Returns JSON: build, instance (table set), live instance, phase, cursor, head, lag, head age, websocket/http mode, RPC count, last error. |
+| `/health` | The process is up and the database is readable. Returns 503 after a fatal error, e.g. preflight failure or a reorg deeper than finality. |
+| `/ready` | This process is live (views point at its tables), and every chain is within `readiness.maxLagBlocks` of its head (default 20) with a head received within `readiness.maxHeadAgeMs` (default 60s). |
+| `/status` | Always 200. JSON with build, instance (table set), live instance, phase, and per chain: cursor, head, lag, head age, finalized block, websocket/http mode, RPC count and last error. |
 
 ## Deploying on Railway
 
-Railway only shifts traffic once the healthcheck passes. It does **not** overlap deployments for a service with a volume attached ("to prevent data corruption"), so the database's location decides what you get:
+**Use Postgres in production; use SQLite on a volume only as a fallback.** Railway won't overlap two deployments of a service that has a volume attached. During a deploy it stops the old container before starting the new one, so a volume always means a short outage.
 
-| Setup | Healthcheck | Downtime on deploy | RPC per deploy |
-|---|---|---|---|
-| **Postgres (recommended)**: set `DATABASE_URL` to a Railway Postgres | `/ready` (see `examples/railway.json`) | **None.** The old process serves until the new one is at the head; then the views swap and Railway stops the old one. | Only uncached spans. Usually ~0. |
-| SQLite on a volume (fallback) | `/health` | Seconds, while the container is replaced. The new build serves the previous build's views while it replays from the cache. | Only uncached spans. Usually ~0. |
-| SQLite on ephemeral disk | `/ready`, with `healthcheckTimeout` raised | None | A full sync on every deploy and on every crash restart |
+| Setup | Volume | Healthcheck | Downtime on deploy | RPC per deploy |
+|---|---|---|---|---|
+| **Postgres (recommended)** | **No.** All state is in Postgres; a volume would only bring back the outage. | `/ready` (see `examples/railway.json`) | **None.** The old process serves until the new one is at the head; then the views swap and Railway stops the old one. | Only uncached spans. Usually ~0. |
+| SQLite (fallback) | **Yes.** It holds the database file. | `/health` | Seconds, while the container is replaced. The new build serves the previous build's views while it replays from the cache. | Only uncached spans. Usually ~0. |
+| SQLite without a volume | No | `/ready` | None | A full resync on every deploy and every crash restart. Avoid this setup. |
 
-With Postgres, point the API at the same database and query the views. Readers never see a half-built table: the swap is one transaction.
+Railway setup for Postgres:
+1. Add a Postgres service.
+2. Set `DATABASE_URL=${{Postgres.DATABASE_URL}}` on the indexer.
+3. Keep the healthcheck on `/ready`.
+4. Point the API at the same database and query the views (see [Typed reads](#typed-reads)).
 
 ## Status / known gaps
 
+- Bun only, because the indexer uses `bun:sqlite`, `Bun.SQL` and `Bun.serve`. The read side (`evm-indexer/schema` plus any Kysely dialect) also works in Node.
 - In SQLite, `bigint` columns are stored as fixed-width text so they sort correctly. In Postgres they're `numeric(78,0)`.
-- A database created by the earlier SQLite-only version is rejected: start from a new database.
-- On this machine, bulk inserts into Postgres take ~50 µs per row, so a large backfill is 2-3× slower on Postgres than on SQLite. Both are far ahead of RPC time for most ranges.
-- Single chain per indexer instance. Run one per chain.
-- No GraphQL or HTTP API layer. Query the tables.
+- A database created by an earlier version of this library is rejected; start from a new database.
+- No GraphQL. Query the views with Kysely or SQL.
 - No traces or receipts (`includeTransactionReceipts`-style); events and `eth_call` only.
+- Handlers inside a chunk see their own buffered writes through `db.find`, but raw SQL against the database doesn't see unflushed writes.
 
 ## Tests
 
-`bun test` runs against an in-process fake chain (HTTP + websocket) that can rewrite its canonical chain. `TEST_DATABASE_URL=postgres://… bun test` runs the same suite on Postgres (one throwaway schema per database). It covers:
+`bun test` runs against an in-process fake chain (HTTP + websocket) that can rewrite its canonical chain. `TEST_DATABASE_URL=postgres://… bun test` runs the same suite on Postgres, with one throwaway schema per database. `bunx tsc --noEmit` also checks `test/types.check.ts`, which pins the public typing with `@ts-expect-error` cases. The tests cover:
 
 - tip reorgs, and deep reorgs inside the range above finality
 - a replacement block at the same height arriving over the websocket
@@ -120,16 +185,18 @@ With Postgres, point the API at the same database and query the views. Readers n
 - new builds replaying from the cache without log fetches, while old views keep serving
 - an added contract fetching only its own span, and rollback to a kept build
 - `/health`, `/ready` and `/status`
-- the same build started while the old process still runs: separate tables, the newest takes the views, the old one never takes them back
+- the same build started while the old process still runs: separate tables, the newest process takes the views, and the old one never takes them back
 - a reorg seen by one of two processes: only its own tables are reverted, and the shared cache holds finalized logs only
 - unfinalized logs moving into the shared cache once finalized
-- `insert` on an existing key failing the chunk
-- bloom skipping
-- non-archive rejection
-- atomic chunks on handler failure
-- reindexing with zero RPC calls
+- two chains in one database: per-chain cursors, and a reorg on one chain leaving the other untouched
+- typed reads on both backends: bigint (including negative values and ordering), bool, json and int columns, also from a separate reader connection
+- generated standalone types
+- bloom skipping, non-archive rejection, atomic chunks on handler failure, `insert` conflicts, and reindexing with zero RPC calls
 
-Scripts:
+Examples and scripts:
+- `examples/zksync-governance/`: port of the zksync-governance Ponder indexer (`schema.ts` + `index.ts`)
+- `examples/multichain/`: governance tokens on mainnet, Arbitrum, OP Mainnet and zkSync, plus Uniswap V3 pools on Base, in one database. `verify.ts` checks indexed rows against on-chain view calls.
+- `scripts/generate-types.ts`: standalone Kysely types for a schema
 - `scripts/preflight-check.ts`: run the archive check against any URL
 - `scripts/bloom-check.ts`: measure bloom false negatives and pass rate on a real chain
 - `scripts/verify-gov.ts`: compare indexed governance state with on-chain view calls
