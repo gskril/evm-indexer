@@ -492,16 +492,21 @@ class ChainSync {
   private async getLogsUpTo(from: bigint, to: bigint, addresses: string[], topics: string[], maxLogs: number): Promise<{ logs: RawLog[]; to: bigint }> {
     if (addresses.length === 0 || topics.length === 0) return { logs: [], to }
     const out: RawLog[] = []
+    let trim = false
     // Address lists can be large with factories; keep each request reasonable.
     for (let i = 0; i < addresses.length; i += 500) {
       const batch = addresses.slice(i, i + 500)
+      const initialCount = out.length
+      const budget = Math.max(1, maxLogs - initialCount)
       // The first attempt covers the whole span (callers already size it); later pieces follow the estimate.
       let f = from
       let t = to
       while (f <= to) {
-        if (out.length >= maxLogs) {
-          // Budget reached: later address batches stop at the same block.
+        if (out.length - initialCount >= budget) {
+          // Every address batch must cover the returned block range. A later batch can
+          // shorten it further, in which case we discard logs past the new boundary.
           to = f - 1n
+          if (i > 0) trim = true
           break
         }
         try {
@@ -539,7 +544,7 @@ class ChainSync {
         }
       }
     }
-    return { logs: out, to }
+    return { logs: trim ? out.filter((l) => BigInt(l.blockNumber) <= to) : out, to }
   }
 
   /**

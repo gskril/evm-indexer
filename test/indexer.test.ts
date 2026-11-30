@@ -708,6 +708,24 @@ test('dense ranges are fetched and applied in bounded pieces, in order', async (
   expect(rangedLogFetches(c, 0).length).toBeGreaterThan(300 * 3 / 50)
 })
 
+test('bounded backfill covers every address batch before advancing the cursor', async () => {
+  const addresses = Array.from({ length: 501 }, (_, i) => `0x${(i + 1).toString(16).padStart(40, '0')}` as const)
+  const c = chain(12, (i) => i > 0 ? [
+    { who: A, amount: BigInt(i * 3), address: addresses[0] },
+    { who: B, amount: BigInt(i * 3 + 1), address: addresses[500] },
+    { who: B, amount: BigInt(i * 3 + 2), address: addresses[500] },
+  ] : [])
+  c.maxLogs = 4
+  c.finalizedLag = 0
+  const seen: bigint[] = []
+  const ix = indexer(c, {
+    stopAtBlock: 12, initialBlockRange: 12, maxChunkLogs: 2, concurrency: 1,
+    contracts: { Counter: { abi: counterAbi, chain: 'local', address: addresses, startBlock: 0 } },
+  }, (amount) => { seen.push(amount) })
+  await ix.start()
+  expect(seen).toEqual(Array.from({ length: 36 }, (_, i) => BigInt(i + 3)))
+})
+
 test('oversized responses are aborted and refetched in smaller ranges; dense stretches size requests by density', async () => {
   // A dense stretch (5 logs per block in 100..199) inside a sparse chain; no provider limits at all.
   const c = chain(400, (i) => (i >= 100 && i < 200 ? Array.from({ length: 5 }, (_, k) => ({ who: k % 2 ? A : B, amount: BigInt(i * 10 + k) })) : i % 40 === 0 ? [{ who: A, amount: 1n }] : []))
