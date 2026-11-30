@@ -737,3 +737,16 @@ test('oversized responses are aborted and refetched in smaller ranges; dense str
   const errors = ix.chain('local').rpc.stats.errors
   expect(Object.keys(errors).some((k) => k.includes('response size exceeded'))).toBe(true)
 })
+
+test('a single block over the response size limit is still read; the range estimate recovers from 1 block', async () => {
+  // Block 50 alone is ~60 logs (~36 KB) against a 20 KB response limit, so the range shrinks to one block.
+  const c = chain(400, (i) => (i === 50 ? Array.from({ length: 60 }, (_, k) => ({ who: k % 2 ? A : B, amount: BigInt(k + 1) })) : i % 25 === 0 ? [{ who: A, amount: 1n }] : []))
+  c.finalizedLag = 0
+  const ix = indexer(c, { tipDistance: 1000, stopAtBlock: 400, initialBlockRange: 64, maxResponseBytes: 20_000 })
+  await ix.start()
+  expect((await state(ix)).totals).toEqual(truth(c).totals)
+  const spans = rangedLogFetches(c, 0).map((f) => Number(f.toBlock) - Number(f.fromBlock) + 1)
+  expect(spans).toContain(1)
+  // After the one-block fetch the estimate grows again instead of staying at 1.
+  expect(Math.max(...spans.slice(spans.lastIndexOf(1)))).toBeGreaterThan(8)
+})

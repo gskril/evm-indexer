@@ -498,9 +498,10 @@ class ChainSync {
       const batch = addresses.slice(i, i + 500)
       const initialCount = out.length
       const budget = Math.max(1, maxLogs - initialCount)
-      // The first attempt covers the whole span (callers already size it); later pieces follow the estimate.
+      // Pieces follow the current estimate (a remainder of a dense range starts small, not with its whole span).
       let f = from
-      let t = to
+      const first = from + BigInt(Math.max(1, Math.min(this.rangeEstimate, this.rangeCap))) - 1n
+      let t = first > to ? to : first
       while (f <= to) {
         if (out.length - initialCount >= budget) {
           // Every address batch must cover the returned block range. A later batch can
@@ -510,14 +511,15 @@ class ChainSync {
           break
         }
         try {
-          const logs = await this.rpc.request<RawLog[]>('eth_getLogs', [{ fromBlock: hex(f), toBlock: hex(t), address: batch, topics: [topics] }])
+          // A single block can't be split, so it's read in full even past the response size limit.
+          const logs = await this.rpc.request<RawLog[]>('eth_getLogs', [{ fromBlock: hex(f), toBlock: hex(t), address: batch, topics: [topics] }], { unlimited: f === t })
           for (const l of logs) out.push(l) // no spread: dense ranges return 10k+ logs
           const span = Number(t - f + 1n)
           if (logs.length > TARGET_LOGS_PER_REQUEST) {
             // Dense: size the next request for ~TARGET logs, so a long dense stretch isn't fetched in huge responses.
             this.rangeEstimate = Math.max(1, Math.floor((span * TARGET_LOGS_PER_REQUEST) / logs.length))
           } else if (span >= this.rangeEstimate) {
-            this.rangeEstimate = Math.min(this.cfg.maxBlockRange, this.rangeCap, Math.floor(this.rangeEstimate * 1.5))
+            this.rangeEstimate = Math.min(this.cfg.maxBlockRange, this.rangeCap, Math.max(this.rangeEstimate + 1, Math.floor(this.rangeEstimate * 1.5)))
           }
           f = t + 1n
           const next = f + BigInt(Math.min(this.rangeEstimate, this.rangeCap)) - 1n
@@ -531,10 +533,13 @@ class ChainSync {
           // A fixed block-range limit caps every later request. A too-many-results error only says this
           // range was dense (zkSync: "Query returned more than 10000 results. Try with this block range
           // [..]"; Alchemy: "Log response size exceeded ..."), so the estimate shrinks here and regrows.
-          const tooManyResults = /more than [\d,]+ results|response size|too many (logs|results)|result(s)? (limit|exceeded)|logs? limit/i.test(e.message)
-          const cap = /(?:up to|limited to|maximum(?: of)?|max(?:imum)?(?: allowed)?:?)\s*(?:a\s+)?([\d,]+)\s*(?:-\s*)?blocks?(?: range)?/i.exec(e.message)
+          const tooManyResults = /more than [\d,]+ results|response size|too many (logs|results)|result(s)? (limit|exceeded)|\blogs? limit/i.test(e.message)
+          const cap =
+            /(?:up to|limited to|maximum(?: of)?|max(?:imum)?(?: allowed)?(?: is)?:?)\s*(?:a\s+)?([\d,]+)\s*(?:-\s*)?(?:blocks?|range)/i.exec(e.message) ??
+            /exceed(?:s|ed)? (?:the )?max(?:imum)? block range:?\s*([\d,]+)/i.exec(e.message) ??
+            /ranges? (?:over|above|greater than) ([\d,]+) blocks/i.exec(e.message)
           if (!tooManyResults && (cap || (m && /block range/i.test(e.message)))) {
-            this.rangeCap = cap ? Number(cap[1]!.replace(/,/g, '')) : Number(size)
+            this.rangeCap = Math.max(1, cap ? Number(cap[1]!.replace(/,/g, '')) : Number(size))
             this.log(`provider caps eth_getLogs at ${this.rangeCap} blocks`)
             size = BigInt(this.rangeCap)
           }
@@ -571,7 +576,7 @@ class ChainSync {
       if (missing.length === 0) return all
       if (round >= 20) throw new Error(`factory children at ${from}-${to} kept multiplying; giving up`)
       const extra = byHash
-        ? await this.rpc.request<RawLog[]>('eth_getLogs', [{ blockHash: byHash, address: missing, topics: [[...topics]] }])
+        ? await this.rpc.request<RawLog[]>('eth_getLogs', [{ blockHash: byHash, address: missing, topics: [[...topics]] }], { unlimited: true })
         : await this.getLogs(from, to, missing, [...topics])
       if (byHash && extra.some((l) => l.blockHash !== byHash)) throw new Error(`eth_getLogs by hash returned logs from another block (${from})`)
       requests.push({ a: new Set(missing), t: topics })
@@ -977,7 +982,7 @@ class ChainSync {
       let logs: RawLog[] = []
       this.metrics.tipBlocks++
       if (!this.cfg.useBloom || bloomMayMatch(h.logsBloom, addresses, topics)) {
-        logs = await this.rpc.request<RawLog[]>('eth_getLogs', [{ blockHash: h.hash, address: addresses, topics: [topics] }])
+        logs = await this.rpc.request<RawLog[]>('eth_getLogs', [{ blockHash: h.hash, address: addresses, topics: [topics] }], { unlimited: true })
         if (logs.some((l) => l.blockHash !== h.hash)) throw new Error(`eth_getLogs by hash returned logs from another block at ${n}`)
         logs = await this.resolveChildren(logs, n, n, { addresses, topics }, h.hash)
       } else {

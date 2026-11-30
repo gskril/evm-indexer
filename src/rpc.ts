@@ -4,7 +4,8 @@
  * polling. Every request is counted so callers can see exactly what they spend.
  */
 
-export type RpcRequest = { method: string; params: unknown[] }
+/** `unlimited`: read the whole response even past maxResponseBytes (requests that can't be split smaller). */
+export type RpcRequest = { method: string; params: unknown[]; unlimited?: boolean }
 
 export class RpcError extends Error {
   constructor(
@@ -102,8 +103,8 @@ export class HttpRpc {
     this.maxResponseBytes = opts.maxResponseBytes ?? 32 * 1024 * 1024
   }
 
-  async request<T = any>(method: string, params: unknown[]): Promise<T> {
-    const [r] = await this.batch<T>([{ method, params }])
+  async request<T = any>(method: string, params: unknown[], opts: { unlimited?: boolean } = {}): Promise<T> {
+    const [r] = await this.batch<T>([{ method, params, unlimited: opts.unlimited }])
     if (r instanceof RpcError) throw r
     return r as T
   }
@@ -176,7 +177,7 @@ export class HttpRpc {
       signal: AbortSignal.any([abort.signal, AbortSignal.timeout(this.timeoutMs)]),
     })
     // Batches (headers, receipts) are bounded by maxBatchSize; only single requests (eth_getLogs) can be huge.
-    const text = reqs.length === 1 ? await readLimited(res, this.maxResponseBytes, abort) : await res.text()
+    const text = reqs.length === 1 && !reqs[0]!.unlimited ? await readLimited(res, this.maxResponseBytes, abort) : await res.text()
     if (text === undefined) {
       // Deterministic for this request: the caller has to ask for less.
       const msg = `response size exceeded ${this.maxResponseBytes} bytes`
