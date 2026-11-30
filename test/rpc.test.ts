@@ -30,4 +30,7 @@ test('redact masks path keys and key-like query params', () => {
   expect(redact('https://rpc.example.com/?apikey=s3cret&x=1')).toBe('https://rpc.example.com/?apikey=***&x=1')
   expect(redact('wss://x.example.com/ws?token=abc')).toBe('wss://x.example.com/ws?token=***')
   expect(redact('https://mainnet.era.zksync.io')).toBe('https://mainnet.era.zksync.io')
+  expect(redact('https://user:hunter2@node.example.com')).toBe('https://***@node.example.com/')
+  expect(redact('wss://acct:s3cr3t@rpc.example.com/ws')).not.toContain('s3cr3t')
+  expect(redact('https://rpc.example.com/?auth=abc')).toBe('https://rpc.example.com/?auth=***')
 })

@@ -25,8 +25,18 @@ export type RpcStats = {
 }
 
 /** Masks API keys in RPC URLs (path segments and key-like query values) for logs. */
-export const redact = (url: string) =>
-  url.replace(/(\/v\d\/|\/)([A-Za-z0-9_-]{16,})/g, '$1***').replace(/([?&][^=&]*(?:key|token|secret)[^=&]*=)[^&]+/gi, '$1***')
+export const redact = (url: string) => {
+  let s = url
+  try {
+    const u = new URL(url)
+    if (u.username || u.password) {
+      u.username = '***'
+      u.password = ''
+      s = u.toString()
+    }
+  } catch {}
+  return s.replace(/(\/v\d\/|\/)([A-Za-z0-9_-]{16,})/g, '$1***').replace(/([?&][^=&]*(?:key|token|secret|auth)[^=&]*=)[^&]+/gi, '$1***')
+}
 
 export type HttpClientOptions = {
   urls: string[]
@@ -144,6 +154,8 @@ export class HttpRpc {
     const out: (T | RpcError | undefined)[] = new Array(reqs.length)
     let pending = reqs.map((_, i) => i)
     let lastErr: unknown
+    // Endpoint whose transport failure made this request move on (for the failover log).
+    let failedIdx: number | undefined
     for (let attempt = 0; attempt <= this.retries + 4 && pending.length > 0; attempt++) {
       const idx = (this.preferred + (lastErr instanceof RpcError ? 0 : attempt)) % this.urls.length
       await this.acquire()
@@ -155,10 +167,11 @@ export class HttpRpc {
           out[i] = r
           if (r instanceof RpcError && !isDeterministicError(r)) retry.push(i)
         })
-        if (idx !== this.preferred && this.urls.length > 1) {
+        if (failedIdx !== undefined && failedIdx !== idx && this.preferred !== idx) {
           const why = lastErr instanceof Error ? `: ${lastErr.message}` : ''
-          this.log?.(`rpc: now using ${redact(this.urls[idx]!)} (${redact(this.urls[this.preferred]!)} failed${why})`)
+          this.log?.(`rpc: now using ${redact(this.urls[idx]!)} (${redact(this.urls[failedIdx]!)} failed${why})`)
         }
+        failedIdx = undefined
         this.preferred = idx
         // Rate limits get extra attempts; other transient errors get `retries`.
         const limit = retry.some((i) => isRateLimit(out[i] as RpcError)) ? this.retries + 4 : this.retries
@@ -167,6 +180,7 @@ export class HttpRpc {
         lastErr = out[retry[0]!]
       } catch (e) {
         lastErr = e
+        failedIdx = idx
         if (attempt >= this.retries) throw e
       } finally {
         this.release()
