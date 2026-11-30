@@ -64,5 +64,8 @@ export class KeyFilter {
 }
 
 function hashes(key: string): [number, number] {
-  return [Bun.hash.murmur32v3(key, 0), Bun.hash.murmur32v3(key, 0x9747b28c) | 1]
+  // Lone surrogates are bound to the database as U+FFFD, so hash them the same way.
+  const s = key as string & { isWellFormed(): boolean; toWellFormed(): string }
+  const k = s.isWellFormed() ? key : s.toWellFormed()
+  return [Bun.hash.murmur32v3(k, 0), Bun.hash.murmur32v3(k, 0x9747b28c) | 1]
 }

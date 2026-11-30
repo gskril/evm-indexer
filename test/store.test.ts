@@ -1,0 +1,74 @@
+import { afterAll, expect, test } from 'bun:test'
+import { SQL } from 'bun'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { t, table } from '../src/index.ts'
+import { Store } from '../src/store.ts'
+
+// TEST_DATABASE_URL=postgres://... runs these against Postgres too.
+const PG = process.env.TEST_DATABASE_URL
+const schemas: string[] = []
+afterAll(async () => {
+  if (!PG || schemas.length === 0) return
+  const sql = new SQL(PG)
+  for (const s of schemas) await sql.unsafe(`DROP SCHEMA IF EXISTS "${s}" CASCADE`)
+  await sql.close()
+})
+function db() {
+  if (!PG) return { database: join(mkdtempSync(join(tmpdir(), 'evmidx-store-')), 's.db'), pgSchema: undefined }
+  const pgSchema = `st_${process.pid}_${schemas.length}_${Date.now() % 1e6}`
+  schemas.push(pgSchema)
+  return { database: PG, pgSchema }
+}
+
+const schema = {
+  acct: table({ id: t.hex().primaryKey(), v: t.bigint().notNull() }),
+}
+const open = (d: ReturnType<typeof db>, maxCacheRows = 0) => Store.open(d.database, schema, { buildHash: 'b1', pgSchema: d.pgSchema, maxCacheRows, log: () => {} })
+const hex = (i: number) => `0x${i.toString(16).padStart(40, '0')}` as const
+
+async function unit(s: Store<typeof schema>, fn: () => Promise<void>) {
+  s.begin(1, 1_000_000n)
+  await fn()
+  await s.commit()
+}
+
+test('json columns cannot be primary keys', () => {
+  expect(() => table({ id: t.json<Record<string, number>>().primaryKey(), v: t.int() })).toThrow("can't be json")
+})
+
+test('keys committed while a key filter is being built are not lost', async () => {
+  const d = db()
+  let s = await open(d)
+  // More than one scan page, so the build pages through the table.
+  await unit(s, async () => {
+    for (let i = 0; i < 25_000; i++) await s.insert('acct', { id: hex(2 * i + 2), v: 1n })
+  })
+  await s.close()
+  s = await open(d) // tables not empty: the filter is built lazily on the first miss
+  // Start a build, and while it runs commit a key that sorts before the scan's later pages.
+  const building = s.find('acct', { id: hex(1) })
+  await unit(s, () => s.insert('acct', { id: hex(3), v: 77n }))
+  expect(await building).toBeUndefined()
+  await unit(s, () => s.upsert('acct', { id: hex(3), v: 1n }, (r) => ({ v: r.v + 1n })))
+  expect((await s.find('acct', { id: hex(3) }))?.v).toBe(78n)
+  // Keys from the scan are present too.
+  await unit(s, () => s.upsert('acct', { id: hex(40_000), v: 1n }, (r) => ({ v: r.v + 1n })))
+  expect((await s.find('acct', { id: hex(40_000) }))?.v).toBe(2n)
+  await s.close()
+}, 60_000)
+
+test('a key filter rules out absent rows and keeps present ones', async () => {
+  const d = db()
+  let s = await open(d)
+  await unit(s, async () => {
+    for (let i = 0; i < 100; i++) await s.insert('acct', { id: hex(i), v: BigInt(i) })
+  })
+  await s.close()
+  s = await open(d)
+  for (let i = 0; i < 100; i++) expect((await s.find('acct', { id: hex(i) }))?.v).toBe(BigInt(i))
+  for (let i = 100; i < 200; i++) expect(await s.find('acct', { id: hex(i) })).toBeUndefined()
+  await s.close()
+})
