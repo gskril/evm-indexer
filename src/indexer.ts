@@ -54,9 +54,9 @@ export type ChainConfig = {
   initialBlockRange?: number
   /** Concurrent eth_getLogs requests during backfill. Default 4. */
   concurrency?: number
-  /** Logs held per backfill fetch before they're processed; bounds memory on dense ranges. Default 20,000. */
+  /** Logs held per backfill fetch before they're processed; bounds memory on dense ranges. Default 5,000. */
   maxChunkLogs?: number
-  /** RPC responses above this size are aborted and the request is retried smaller (eth_getLogs). Default 32 MiB. */
+  /** RPC responses above this size are aborted and the request is retried smaller (eth_getLogs). Default 8 MiB. */
   maxResponseBytes?: number
   /** Blocks near head processed one-by-one by hash. Default 10. */
   tipDistance?: number
@@ -249,10 +249,10 @@ class ChainSync {
     config: ChainConfig,
     private ix: Indexer<any, any, any>,
   ) {
-    this.cfg = { maxBlockRange: 100_000, initialBlockRange: 10_000, concurrency: 4, maxChunkLogs: 20_000, tipDistance: 10, pollingIntervalMs: 2_000, useBloom: true, ...config }
+    this.cfg = { maxBlockRange: 100_000, initialBlockRange: 10_000, concurrency: 4, maxChunkLogs: 5_000, tipDistance: 10, pollingIntervalMs: 2_000, useBloom: true, ...config }
     this.id = config.id
     this.rangeEstimate = this.cfg.initialBlockRange
-    this.rpc = new HttpRpc({ urls: Array.isArray(config.rpc) ? config.rpc : [config.rpc], maxResponseBytes: config.maxResponseBytes })
+    this.rpc = new HttpRpc({ urls: Array.isArray(config.rpc) ? config.rpc : [config.rpc], maxResponseBytes: config.maxResponseBytes ?? 8 * 1024 * 1024 })
     this.placements = placements(ix.contracts, name)
     this.stopAt = config.stopAtBlock === undefined ? undefined : BigInt(config.stopAtBlock)
   }
