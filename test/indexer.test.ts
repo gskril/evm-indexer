@@ -42,7 +42,7 @@ const schema = {
   totals: table({ who: t.hex().primaryKey(), total: t.bigint().notNull() }),
   incs: table({ id: t.text().primaryKey(), who: t.hex().notNull(), amount: t.bigint().notNull(), block: t.bigint().notNull() }),
 }
-const CHAIN_KEYS = new Set(['ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'initialBlockRange', 'maxChunkLogs', 'maxResponseBytes', 'concurrency', 'tipDistance', 'finality', 'useBloom'])
+const CHAIN_KEYS = new Set(['ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'statusLogIntervalMs', 'initialBlockRange', 'maxChunkLogs', 'maxResponseBytes', 'concurrency', 'tipDistance', 'finality', 'useBloom'])
 function split(opts: Record<string, any>) {
   const chainOpts: Record<string, any> = {}
   const rest: Record<string, any> = {}
@@ -249,6 +249,35 @@ test('tiny row cache: reorgs that revert new and updated rows stay exact', async
   c.mine(manyKeys(500))
   await until(() => at(ix) === BigInt(c.head()))
   expect(await state(ix)).toEqual(truth(c))
+})
+
+test('live status line every interval, and a warning when the head stalls', async () => {
+  const c = chain(20, every3)
+  const logs: string[] = []
+  const ix = indexer(c, { statusLogIntervalMs: 200, log: (m: string) => logs.push(m) })
+  await ix.start()
+  const mining = setInterval(() => c.mine([{ who: A, amount: 1n }]), 20)
+  // A line that saw blocks with logs applied.
+  const withLogs = () => logs.find((m) => / at block /.test(m) && /\+[1-9]\d* logs/.test(m))
+  await until(() => !!withLogs(), 3000)
+  clearInterval(mining)
+  expect(withLogs()).toMatch(/\[local\] (live|catchup) at block \d+ \(lag \d+, (ws|http)\) · last 200ms: \+\d+ blocks, \+\d+ logs, \+\d+ rpc, 0 reorgs/)
+  // No new blocks: the next line says the head is stalled.
+  await until(() => logs.some((m) => m.includes('warning: no new head')), 3000)
+})
+
+test('the status line stops when the chain reaches stopAtBlock', async () => {
+  const c = chain(20, every3)
+  const logs: string[] = []
+  const ix = indexer(c, { stopAtBlock: 26, statusLogIntervalMs: 100, log: (m: string) => logs.push(m) })
+  const started = ix.start()
+  const mining = setInterval(() => c.mine(), 20)
+  await started
+  await until(() => logs.some((m) => m.includes('reached stopAtBlock')), 5000)
+  clearInterval(mining)
+  const n = logs.length
+  await Bun.sleep(400)
+  expect(logs.slice(n).filter((m) => m.includes('no new head') || m.includes(' at block '))).toEqual([])
 })
 
 test('reindex replays cached logs with zero RPC calls', async () => {
