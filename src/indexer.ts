@@ -473,44 +473,43 @@ class ChainSync {
 
   // ---------------------------------------------------------------- log fetching
 
-  /** eth_getLogs over [from,to], splitting on range/size errors and adapting the range estimate. */
+  /** eth_getLogs over [from,to], shrinking on range/size errors and adapting the range estimate. */
   private async getLogs(from: bigint, to: bigint, addresses: string[], topics: string[]): Promise<RawLog[]> {
     if (addresses.length === 0 || topics.length === 0) return []
     const out: RawLog[] = []
     // Address lists can be large with factories; keep each request reasonable.
     for (let i = 0; i < addresses.length; i += 500) {
-      const params = [{ fromBlock: hex(from), toBlock: hex(to), address: addresses.slice(i, i + 500), topics: [topics] }]
-      try {
-        out.push(...(await this.rpc.request<RawLog[]>('eth_getLogs', params)))
-        if (to - from + 1n >= BigInt(this.rangeEstimate)) this.rangeEstimate = Math.min(this.cfg.maxBlockRange, this.rangeCap, Math.floor(this.rangeEstimate * 1.5))
-      } catch (e) {
-        if (!(e instanceof RpcError) || from === to) throw e
-        // Use the provider's suggested range when given (Alchemy: "this block range should work: [0x.., 0x..]").
-        const m = /\[(0x[0-9a-f]+),\s*(0x[0-9a-f]+)\]/i.exec(e.message)
-        const span = to - from + 1n
-        let size = m ? BigInt(m[2]!) - BigInt(m[1]!) + 1n : span / 2n
-        // A fixed block-range limit caps every later request. A too-many-results error only says this
-        // range was dense (zkSync: "Query returned more than 10000 results. Try with this block range
-        // [..]"; Alchemy: "Log response size exceeded ..."), so the estimate shrinks here and regrows.
-        const tooManyResults = /more than [\d,]+ results|response size|too many (logs|results)|result(s)? (limit|exceeded)|logs? limit/i.test(e.message)
-        const cap = /(?:up to|limited to|maximum(?: of)?|max(?:imum)?(?: allowed)?:?)\s*(?:a\s+)?([\d,]+)\s*(?:-\s*)?blocks?(?: range)?/i.exec(e.message)
-        if (!tooManyResults && (cap || (m && /block range/i.test(e.message)))) {
-          this.rangeCap = cap ? Number(cap[1]!.replace(/,/g, '')) : Number(size)
-          this.log(`provider caps eth_getLogs at ${this.rangeCap} blocks`)
-          if (!m) size = BigInt(this.rangeCap)
-        }
-        if (size <= 0n || size >= span) size = span / 2n
-        this.rangeEstimate = Math.max(1, Number(size))
-        const batch = addresses.slice(i, i + 500)
-        if (span > BigInt(this.rangeCap)) {
-          // Known block-range limit: request the whole span in pieces that fit it.
-          const cap = BigInt(this.rangeCap)
-          for (let f = from; f <= to; f += cap) out.push(...(await this.getLogs(f, f + cap - 1n > to ? to : f + cap - 1n, batch, topics)))
-        } else {
-          // Too many results (or unknown): fetch the suggested piece, then the rest, which may be sparser.
-          const mid = from + size - 1n
-          out.push(...(await this.getLogs(from, mid, batch, topics)))
-          out.push(...(await this.getLogs(mid + 1n, to, batch, topics)))
+      const batch = addresses.slice(i, i + 500)
+      // The first attempt covers the whole span (callers already size it); later pieces follow the estimate.
+      let f = from
+      let t = to
+      while (f <= to) {
+        try {
+          const logs = await this.rpc.request<RawLog[]>('eth_getLogs', [{ fromBlock: hex(f), toBlock: hex(t), address: batch, topics: [topics] }])
+          for (const l of logs) out.push(l) // no spread: dense ranges return 10k+ logs
+          if (t - f + 1n >= BigInt(this.rangeEstimate)) this.rangeEstimate = Math.min(this.cfg.maxBlockRange, this.rangeCap, Math.floor(this.rangeEstimate * 1.5))
+          f = t + 1n
+          const next = f + BigInt(Math.min(this.rangeEstimate, this.rangeCap)) - 1n
+          t = next > to ? to : next
+        } catch (e) {
+          if (!(e instanceof RpcError) || f === t) throw e
+          const span = t - f + 1n
+          // Use the provider's suggested range when given (Alchemy: "this block range should work: [0x.., 0x..]").
+          const m = /\[(0x[0-9a-f]+),\s*(0x[0-9a-f]+)\]/i.exec(e.message)
+          let size = m ? BigInt(m[2]!) - BigInt(m[1]!) + 1n : span / 2n
+          // A fixed block-range limit caps every later request. A too-many-results error only says this
+          // range was dense (zkSync: "Query returned more than 10000 results. Try with this block range
+          // [..]"; Alchemy: "Log response size exceeded ..."), so the estimate shrinks here and regrows.
+          const tooManyResults = /more than [\d,]+ results|response size|too many (logs|results)|result(s)? (limit|exceeded)|logs? limit/i.test(e.message)
+          const cap = /(?:up to|limited to|maximum(?: of)?|max(?:imum)?(?: allowed)?:?)\s*(?:a\s+)?([\d,]+)\s*(?:-\s*)?blocks?(?: range)?/i.exec(e.message)
+          if (!tooManyResults && (cap || (m && /block range/i.test(e.message)))) {
+            this.rangeCap = cap ? Number(cap[1]!.replace(/,/g, '')) : Number(size)
+            this.log(`provider caps eth_getLogs at ${this.rangeCap} blocks`)
+            size = BigInt(this.rangeCap)
+          }
+          if (size <= 0n || size >= span) size = span / 2n
+          this.rangeEstimate = Math.max(1, Number(size))
+          t = f + size - 1n
         }
       }
     }
