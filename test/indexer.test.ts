@@ -194,6 +194,23 @@ test('handler failure leaves no partial state (atomic chunks)', async () => {
   expect(await ix.store.cursor(c.chainId)).toBeUndefined()
 })
 
+test('a restarted run resumes from its saved cursor and says so', async () => {
+  const c = chain(80, every3)
+  c.finalizedLag = 0
+  const db = sharedDb()
+  const first = indexer(c, { ...db, stopAtBlock: 40, initialBlockRange: 10 })
+  await first.start()
+  await first.close()
+  const logs: string[] = []
+  const second = indexer(c, { ...db, stopAtBlock: 80, initialBlockRange: 10, log: (m: string) => logs.push(m) })
+  await second.start()
+  expect(at(second)).toBe(80n)
+  expect(await viewState(second)).toEqual(truth(c))
+  expect(logs.find((m) => m.includes('backfill'))).toContain('resuming backfill at block 41 (50.6% of 0 -> 80 already indexed), 40 blocks left')
+  // Progress is measured over the whole range, so it ends at 100%, not at the share of this run.
+  expect(logs.filter((m) => /backfill \d/.test(m)).at(-1)).toMatch(/backfill 100\.0% block 80 \(0 left\)/)
+})
+
 test('reindex replays cached logs with zero RPC calls', async () => {
   const c = chain(60, every3)
   c.finalizedLag = 0
