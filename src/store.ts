@@ -10,7 +10,9 @@
  *   the cursor.
  * - Rows read or written stay in an in-memory cache. While a table's cache is
  *   complete (it started empty and nothing has been evicted), a miss means "no
- *   such row" and costs no query, which keeps backfill and rebuilds fast.
+ *   such row" and costs no query, which keeps backfill and rebuilds fast. After
+ *   that, a per-table Bloom filter of primary keys rules out most lookups of rows
+ *   that don't exist (e.g. a new account), so only possible hits query the database.
  * - Writes in blocks above the chain's finalized block record the previous row in
  *   `_undo`, so a reorg can be reverted exactly.
  *
@@ -33,6 +35,7 @@
 import { type ColumnType, CompiledQuery, type Generated, Kysely, type RawBuilder, type Transaction, sql } from 'kysely'
 
 import { BunPostgresDialect, BunSqliteDialect, isPostgresUrl } from './dialects.ts'
+import { KeyFilter } from './keyfilter.ts'
 import {
   type ColumnKind,
   type Database,
@@ -126,6 +129,15 @@ export class Store<S extends Schema = Schema> {
   private cache = new Map<string, Map<string, AnyRow | null>>()
   private cacheRows = 0
   private complete = new Set<string>()
+  /**
+   * Per table, a Bloom filter over every primary key the table holds (built from the table, plus
+   * every key written since). A lookup it rules out costs no query even after the cache was
+   * evicted, which matters when each query is a network round trip. Missing = not built yet.
+   */
+  private keyFilters = new Map<string, KeyFilter>()
+  private keyFilterBuilds = new Map<string, Promise<KeyFilter>>()
+  /** Bumped when a table's filter is invalidated, so a build that was in flight is discarded. */
+  private keyFilterGen = new Map<string, number>()
   private dirty = new Map<string, Map<string, Dirty>>()
   private undo: unknown[][] = []
   private undoSeen = new Set<string>()
@@ -207,7 +219,10 @@ export class Store<S extends Schema = Schema> {
         await store.createTables(raw)
         for (const t of Object.keys(schema)) {
           const any = await sql`SELECT 1 FROM ${store.tableRef(t)} LIMIT 1`.execute(raw)
-          if (any.rows.length === 0) store.complete.add(t)
+          if (any.rows.length === 0) {
+            store.complete.add(t)
+            store.keyFilters.set(t, new KeyFilter())
+          }
         }
         for (const r of await q.selectFrom('_meta').select(['key', 'value']).where('key', 'like', `cached_to:${id}:%`).execute()) {
           store.cachedTo.set(Number(r.key.split(':')[2]), BigInt(r.value))
@@ -556,12 +571,64 @@ export class Store<S extends Schema = Schema> {
   private async load(table: string, key: string, pk: AnyRow): Promise<AnyRow | null> {
     const hit = this.cached(table, key)
     if (hit !== undefined) return hit
+    const filter = await this.keyFilter(table)
+    // Only an installed filter is trusted: one invalidated while it was built may miss rows.
+    if (this.keyFilters.get(table) === filter && !filter.has(key)) {
+      this.setCached(table, key, null)
+      return null
+    }
     const enc = this.enc(table, pk)
     const where = sql.join(Object.entries(enc).map(([c, v]) => sql`${sql.ref(c)} = ${v}`), sql` AND `)
     const r = (await sql<AnyRow>`SELECT * FROM ${this.tableRef(table)} WHERE ${where}`.execute(this.base)).rows[0]
     const row = r ? (this.decode(table, r) as AnyRow) : null
     this.setCached(table, key, row)
     return row
+  }
+  private dropKeyFilter(table: string) {
+    this.keyFilters.delete(table)
+    this.keyFilterBuilds.delete(table)
+    this.keyFilterGen.set(table, (this.keyFilterGen.get(table) ?? 0) + 1)
+  }
+  /** The table's key filter, built on first use by scanning its primary keys in pages. */
+  private keyFilter(table: string): KeyFilter | Promise<KeyFilter> {
+    const f = this.keyFilters.get(table)
+    if (f) return f
+    let p = this.keyFilterBuilds.get(table)
+    if (!p) {
+      const gen = this.keyFilterGen.get(table) ?? 0
+      p = this.buildKeyFilter(table, gen)
+      p.catch(() => {
+        if (this.keyFilterBuilds.get(table) === p) this.keyFilterBuilds.delete(table)
+      })
+      this.keyFilterBuilds.set(table, p)
+    }
+    return p
+  }
+  private async buildKeyFilter(table: string, gen: number): Promise<KeyFilter> {
+    const t0 = Date.now()
+    const cols = this.pkCols[table]!
+    const f = new KeyFilter()
+    const colList = sql.join(cols.map((c) => sql.ref(c)))
+    let last: unknown[] | undefined
+    for (;;) {
+      const after = last ? sql`WHERE (${colList}) > (${sql.join(last.map((v) => sql`${v}`))})` : sql``
+      const rows = (await sql<AnyRow>`SELECT ${colList} FROM ${this.tableRef(table)} ${after} ORDER BY ${colList} LIMIT ${KEY_SCAN_PAGE}`.execute(this.base)).rows
+      for (const r of rows) f.add(this.keyOf(table, this.decode(table, r) as AnyRow).key)
+      if (rows.length < KEY_SCAN_PAGE) break
+      const end = rows[rows.length - 1]!
+      last = cols.map((c) => end[c])
+    }
+    // Rows written since the scan started (or not yet flushed) are cached; add their keys too.
+    for (const [key, d] of this.dirty.get(table) ?? []) if (d.kind !== 'delete') f.add(key)
+    for (const [key, row] of this.cache.get(table) ?? []) if (row) f.add(key)
+    // Install synchronously with the additions above, so no write can fall in between. A build
+    // invalidated meanwhile (revert, truncate) is discarded.
+    if ((this.keyFilterGen.get(table) ?? 0) === gen) {
+      this.keyFilters.set(table, f)
+      this.keyFilterBuilds.delete(table)
+    }
+    if (f.size > 10_000) this.log(`key filter for ${table}: ${f.size} keys in ${Date.now() - t0}ms (${Math.round(f.bytes / 1024)} KiB)`)
+    return f
   }
   private put(table: string, key: string, pk: AnyRow, prev: AnyRow | null, next: AnyRow | null, kind: Dirty['kind']) {
     const u = this.unitChain
@@ -574,6 +641,7 @@ export class Store<S extends Schema = Schema> {
       }
     }
     this.setCached(table, key, next)
+    if (next) this.keyFilters.get(table)?.add(key)
     let d = this.dirty.get(table)
     if (!d) this.dirty.set(table, (d = new Map()))
     const was = d.get(key)?.kind
@@ -649,6 +717,7 @@ export class Store<S extends Schema = Schema> {
           await this.bulkInsert(q, this.phys(table), cols, cols.map((c) => this.kinds[table]![c]!), [cols.map((c) => enc[c] ?? null)], sql``)
         }
       }
+      for (const r of rows) this.dropKeyFilter(r.tbl)
       await q.deleteFrom('_undo').where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '>', n).execute()
       await q.deleteFrom('_pending_logs').where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '>', n).execute()
       await q.deleteFrom('_blocks').where('build', '=', this.id).where('chain_id', '=', chainId).where('number', '>', n).execute()
@@ -865,13 +934,20 @@ export class Store<S extends Schema = Schema> {
       await q.deleteFrom('_undo').where('build', '=', this.id).execute()
     })
     this.evict()
-    for (const t of Object.keys(this.schema)) this.complete.add(t)
+    for (const t of Object.keys(this.schema)) {
+      this.complete.add(t)
+      this.dropKeyFilter(t)
+      this.keyFilters.set(t, new KeyFilter())
+    }
   }
   /** Cheap liveness probe for /health. */
   async ping() {
     await sql`SELECT 1`.execute(this.base)
   }
 }
+
+/** Primary keys read per query when building a key filter. */
+const KEY_SCAN_PAGE = 20_000
 
 async function createShared(q: Transaction<Internal>, pg: boolean) {
   const s = q.schema
