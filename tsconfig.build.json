@@ -11,5 +11,8 @@
     "outDir": "dist",
     "rootDir": "src"
   },
-  "files": ["src/schema.ts"]
+  "files": [
+    "src/schema.ts",
+    "src/plugin.ts"
+  ]
 }

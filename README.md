@@ -4,13 +4,18 @@ A small, provider-agnostic EVM event indexer library for Bun. It uses only stand
 
 ## Install
 
-Install the `release` branch. CI publishes it from `main` with the Node build of `evm-indexer-t3/schema` included, so there's no install script to allow:
+Not published to npm. Install from git, pinned to a commit. A `prepare` script builds the Node entry (`dist/` for `evm-indexer-t3/schema`) in your repo, so no build output is committed here. Package managers don't run a git dependency's scripts unless you allow it:
 
-```sh
-bun add github:gskril/evm-indexer-t3#release   # or npm / pnpm add
-```
+- **npm:** `npm i github:gskril/evm-indexer-t3#<sha>`. Runs `prepare` by default.
+- **Bun:** add `"trustedDependencies": ["evm-indexer-t3"]` to package.json, then `bun add git+ssh://git@github.com/gskril/evm-indexer-t3.git#<sha>`. While the repo is private, use the `git+ssh` form: Bun fetches `github:` specs as unauthenticated tarballs.
+- **pnpm 10:** allow the exact commit in `pnpm-workspace.yaml`, then `pnpm add github:gskril/evm-indexer-t3#<sha>`:
 
-`main` is source only. Each release is also tagged `build-<sha>`, so a lockfile pinned to an older build keeps resolving. While the repo is private, npm and pnpm install through your git credentials. Bun downloads GitHub dependencies as unauthenticated tarballs, so it needs `git+ssh://git@github.com/gskril/evm-indexer-t3.git#release` and an SSH key.
+  ```yaml
+  onlyBuiltDependencies:
+    - "evm-indexer-t3@git+https://github.com/gskril/evm-indexer-t3.git#<sha>"
+  ```
+
+The Bun-only indexer (`evm-indexer-t3`) runs from source. `typescript` is a regular dependency because Bun doesn't install a git dependency's devDependencies before its `prepare` runs.
 
 ```ts
 // schema.ts: no runtime dependencies, so your API can import it for typed queries
