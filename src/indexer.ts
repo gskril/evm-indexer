@@ -56,6 +56,8 @@ export type ChainConfig = {
   concurrency?: number
   /** Logs held per backfill fetch before they're processed; bounds memory on dense ranges. Default 20,000. */
   maxChunkLogs?: number
+  /** RPC responses above this size are aborted and the request is retried smaller (eth_getLogs). Default 32 MiB. */
+  maxResponseBytes?: number
   /** Blocks near head processed one-by-one by hash. Default 10. */
   tipDistance?: number
   pollingIntervalMs?: number
@@ -176,6 +178,9 @@ export type IndexerStatus = {
 
 // ---------------------------------------------------------------- internals
 
+/** After a dense eth_getLogs response, later requests are sized for about this many logs. */
+const TARGET_LOGS_PER_REQUEST = 10_000
+
 type RawLog = {
   address: string
   topics: `0x${string}`[]
@@ -247,7 +252,7 @@ class ChainSync {
     this.cfg = { maxBlockRange: 100_000, initialBlockRange: 10_000, concurrency: 4, maxChunkLogs: 20_000, tipDistance: 10, pollingIntervalMs: 2_000, useBloom: true, ...config }
     this.id = config.id
     this.rangeEstimate = this.cfg.initialBlockRange
-    this.rpc = new HttpRpc({ urls: Array.isArray(config.rpc) ? config.rpc : [config.rpc] })
+    this.rpc = new HttpRpc({ urls: Array.isArray(config.rpc) ? config.rpc : [config.rpc], maxResponseBytes: config.maxResponseBytes })
     this.placements = placements(ix.contracts, name)
     this.stopAt = config.stopAtBlock === undefined ? undefined : BigInt(config.stopAtBlock)
   }
@@ -502,7 +507,13 @@ class ChainSync {
         try {
           const logs = await this.rpc.request<RawLog[]>('eth_getLogs', [{ fromBlock: hex(f), toBlock: hex(t), address: batch, topics: [topics] }])
           for (const l of logs) out.push(l) // no spread: dense ranges return 10k+ logs
-          if (t - f + 1n >= BigInt(this.rangeEstimate)) this.rangeEstimate = Math.min(this.cfg.maxBlockRange, this.rangeCap, Math.floor(this.rangeEstimate * 1.5))
+          const span = Number(t - f + 1n)
+          if (logs.length > TARGET_LOGS_PER_REQUEST) {
+            // Dense: size the next request for ~TARGET logs, so a long dense stretch isn't fetched in huge responses.
+            this.rangeEstimate = Math.max(1, Math.floor((span * TARGET_LOGS_PER_REQUEST) / logs.length))
+          } else if (span >= this.rangeEstimate) {
+            this.rangeEstimate = Math.min(this.cfg.maxBlockRange, this.rangeCap, Math.floor(this.rangeEstimate * 1.5))
+          }
           f = t + 1n
           const next = f + BigInt(Math.min(this.rangeEstimate, this.rangeCap)) - 1n
           t = next > to ? to : next

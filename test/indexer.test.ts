@@ -42,7 +42,7 @@ const schema = {
   totals: table({ who: t.hex().primaryKey(), total: t.bigint().notNull() }),
   incs: table({ id: t.text().primaryKey(), who: t.hex().notNull(), amount: t.bigint().notNull(), block: t.bigint().notNull() }),
 }
-const CHAIN_KEYS = new Set(['ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'initialBlockRange', 'maxChunkLogs', 'concurrency', 'tipDistance', 'finality', 'useBloom'])
+const CHAIN_KEYS = new Set(['ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'initialBlockRange', 'maxChunkLogs', 'maxResponseBytes', 'concurrency', 'tipDistance', 'finality', 'useBloom'])
 function split(opts: Record<string, any>) {
   const chainOpts: Record<string, any> = {}
   const rest: Record<string, any> = {}
@@ -706,4 +706,16 @@ test('dense ranges are fetched and applied in bounded pieces, in order', async (
   expect(seen).toEqual(Array.from({ length: 298 }, (_, k) => BigInt(k + 3)))
   // No single fetch returned more than the result limit (pieces stayed small).
   expect(rangedLogFetches(c, 0).length).toBeGreaterThan(300 * 3 / 50)
+})
+
+test('oversized responses are aborted and refetched in smaller ranges; dense stretches size requests by density', async () => {
+  // A dense stretch (5 logs per block in 100..199) inside a sparse chain; no provider limits at all.
+  const c = chain(400, (i) => (i >= 100 && i < 200 ? Array.from({ length: 5 }, (_, k) => ({ who: k % 2 ? A : B, amount: BigInt(i * 10 + k) })) : i % 40 === 0 ? [{ who: A, amount: 1n }] : []))
+  c.finalizedLag = 0
+  // ~600 bytes per raw log: 30 KB allows ~50 logs per response.
+  const ix = indexer(c, { tipDistance: 1000, stopAtBlock: 400, initialBlockRange: 400, maxResponseBytes: 30_000 })
+  await ix.start()
+  expect((await state(ix)).totals).toEqual(truth(c).totals)
+  const errors = ix.chain('local').rpc.stats.errors
+  expect(Object.keys(errors).some((k) => k.includes('response size exceeded'))).toBe(true)
 })
