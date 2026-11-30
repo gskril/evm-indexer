@@ -4,7 +4,8 @@
  * polling. Every request is counted so callers can see exactly what they spend.
  */
 
-export type RpcRequest = { method: string; params: unknown[] }
+/** `unlimited`: read the whole response even past maxResponseBytes (requests that can't be split smaller). */
+export type RpcRequest = { method: string; params: unknown[]; unlimited?: boolean }
 
 export class RpcError extends Error {
   constructor(
@@ -31,6 +32,12 @@ export type HttpClientOptions = {
   timeoutMs?: number
   /** Max concurrent HTTP requests. Default 8. */
   maxInFlight?: number
+  /**
+   * Responses larger than this are aborted while downloading and returned as a "response size
+   * exceeded" RpcError, so callers can ask for less (e.g. a smaller eth_getLogs range) instead of
+   * buffering an unbounded body. Default 32 MiB.
+   */
+  maxResponseBytes?: number
 }
 
 /** Rate limits / overload: always retry with backoff. */
@@ -48,6 +55,31 @@ function isDeterministicError(e: RpcError) {
   )
 }
 
+/** The body as text, or undefined (download aborted) once it exceeds `max` bytes. */
+async function readLimited(res: Response, max: number, abort: AbortController): Promise<string | undefined> {
+  const declared = Number(res.headers.get('content-length') ?? NaN)
+  if (declared > max) {
+    abort.abort()
+    return undefined
+  }
+  if (!res.body) return await res.text()
+  const reader = res.body.getReader()
+  const parts: Uint8Array[] = []
+  let size = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    size += value.byteLength
+    if (size > max) {
+      abort.abort()
+      await reader.cancel().catch(() => {})
+      return undefined
+    }
+    parts.push(value)
+  }
+  return Buffer.concat(parts).toString('utf8')
+}
+
 export class HttpRpc {
   readonly stats: RpcStats = { requests: {}, httpRoundTrips: 0, errors: {} }
   private urls: string[]
@@ -58,6 +90,7 @@ export class HttpRpc {
   private nextId = 1
   private inFlight = 0
   private maxInFlight: number
+  private maxResponseBytes: number
   private waiters: (() => void)[] = []
 
   constructor(opts: HttpClientOptions) {
@@ -67,10 +100,11 @@ export class HttpRpc {
     this.retries = opts.retries ?? 4
     this.timeoutMs = opts.timeoutMs ?? 30_000
     this.maxInFlight = opts.maxInFlight ?? 8
+    this.maxResponseBytes = opts.maxResponseBytes ?? 32 * 1024 * 1024
   }
 
-  async request<T = any>(method: string, params: unknown[]): Promise<T> {
-    const [r] = await this.batch<T>([{ method, params }])
+  async request<T = any>(method: string, params: unknown[], opts: { unlimited?: boolean } = {}): Promise<T> {
+    const [r] = await this.batch<T>([{ method, params, unlimited: opts.unlimited }])
     if (r instanceof RpcError) throw r
     return r as T
   }
@@ -135,13 +169,24 @@ export class HttpRpc {
     const body = reqs.map((r) => ({ jsonrpc: '2.0', id: this.nextId++, method: r.method, params: r.params }))
     for (const r of reqs) this.stats.requests[r.method] = (this.stats.requests[r.method] ?? 0) + 1
     this.stats.httpRoundTrips++
+    const abort = new AbortController()
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body.length === 1 ? body[0] : body),
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(this.timeoutMs)]),
     })
-    const text = await res.text()
+    // Batches (headers, receipts) are bounded by maxBatchSize; only single requests (eth_getLogs) can be huge.
+    const text = reqs.length === 1 && !reqs[0]!.unlimited ? await readLimited(res, this.maxResponseBytes, abort) : await res.text()
+    if (text === undefined) {
+      // Deterministic for this request: the caller has to ask for less.
+      const msg = `response size exceeded ${this.maxResponseBytes} bytes`
+      return reqs.map((r) => {
+        const key = `${r.method}: ${msg}`
+        this.stats.errors[key] = (this.stats.errors[key] ?? 0) + 1
+        return new RpcError(msg, undefined, r.method)
+      })
+    }
     let json: any
     try {
       json = JSON.parse(text)

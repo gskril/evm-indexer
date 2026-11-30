@@ -30,7 +30,7 @@
  *
  * Every per-chain table carries `chain_id`.
  */
-import { type ColumnType, type Generated, Kysely, type RawBuilder, type Transaction, sql } from 'kysely'
+import { type ColumnType, CompiledQuery, type Generated, Kysely, type RawBuilder, type Transaction, sql } from 'kysely'
 
 import { BunPostgresDialect, BunSqliteDialect, isPostgresUrl } from './dialects.ts'
 import {
@@ -465,10 +465,16 @@ export class Store<S extends Schema = Schema> {
       return
     }
     const per = Math.max(1, Math.floor(30_000 / cols.length))
+    const prefix = sql`INSERT INTO ${ref} (${colList}) VALUES `.compile(q).sql
+    const tail = suffix.compile(q)
+    const tuple = `(${Array(cols.length).fill('?').join(', ')})`
     for (let i = 0; i < rows.length; i += per) {
       const chunk = rows.slice(i, i + per)
-      const values = sql.join(chunk.map((r) => sql`(${sql.join(r.map((v) => sql.val(v)))})`))
-      await sql`INSERT INTO ${ref} (${colList}) VALUES ${values} ${suffix}`.execute(q)
+      // SQLite binds positional placeholders directly. Skip allocating a query tree per value.
+      const values = Array(chunk.length).fill(tuple).join(', ')
+      const parameters = chunk.flat()
+      for (const param of tail.parameters) parameters.push(param)
+      await q.executeQuery(CompiledQuery.raw(`${prefix}${values} ${tail.sql}`, parameters))
     }
   }
 

@@ -5,14 +5,15 @@
     "moduleResolution": "NodeNext",
     "strict": true,
     "skipLibCheck": true,
-    "types": [],
+    "types": [
+      "bun-types"
+    ],
     "declaration": true,
     "rewriteRelativeImportExtensions": true,
     "outDir": "dist",
     "rootDir": "src"
   },
-  "files": [
-    "src/schema.ts",
-    "src/plugin.ts"
+  "include": [
+    "src"
   ]
 }

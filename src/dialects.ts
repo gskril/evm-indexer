@@ -48,19 +48,36 @@ const fileMutexes = new Map<string, Mutex>()
 class BunSqliteConnection implements DatabaseConnection {
   private stmts = new Map<string, ReturnType<Database['prepare']>>()
   constructor(readonly db: Database) {}
+  private clearStatements() {
+    for (const st of this.stmts.values()) st.finalize()
+    this.stmts.clear()
+  }
+  close() {
+    this.clearStatements()
+    this.db.close()
+  }
   async executeQuery<R>(q: CompiledQuery): Promise<QueryResult<R>> {
-    let stmt = this.stmts.get(q.sql)
+    // Bulk inserts can have thousands of parameters and distinct SQL for each row count.
+    // Finalize large statements promptly to release their native allocations and bindings.
+    const reuse = q.parameters.length <= 200
+    let stmt = reuse ? this.stmts.get(q.sql) : undefined
     if (!stmt) {
-      if (this.stmts.size > 1000) this.stmts.clear()
       stmt = this.db.prepare(q.sql)
-      this.stmts.set(q.sql, stmt)
+      if (reuse) {
+        if (this.stmts.size >= 500) this.clearStatements()
+        this.stmts.set(q.sql, stmt)
+      }
     }
-    const params = q.parameters.map((p) => (typeof p === 'boolean' ? (p ? 1 : 0) : p)) as any[]
-    if (stmt.columnNames.length > 0) return { rows: stmt.all(...params) as R[] }
-    const r = stmt.run(...params)
-    // DDL can invalidate cached statements.
-    if (/^\s*(create|drop|alter)\b/i.test(q.sql)) this.stmts.clear()
-    return { rows: [], numAffectedRows: BigInt(r.changes), insertId: BigInt(r.lastInsertRowid) }
+    try {
+      const params = q.parameters.map((p) => (typeof p === 'boolean' ? (p ? 1 : 0) : p)) as any[]
+      if (stmt.columnNames.length > 0) return { rows: stmt.all(...params) as R[] }
+      const r = stmt.run(...params)
+      // DDL can invalidate cached statements.
+      if (/^\s*(create|drop|alter)\b/i.test(q.sql)) this.clearStatements()
+      return { rows: [], numAffectedRows: BigInt(r.changes), insertId: BigInt(r.lastInsertRowid) }
+    } finally {
+      if (!reuse) stmt.finalize()
+    }
   }
   // biome-ignore lint/correctness/useYield: streaming is not supported
   async *streamQuery(): AsyncIterableIterator<QueryResult<never>> {
@@ -103,7 +120,7 @@ class BunSqliteDriver implements Driver {
     r?.()
   }
   async destroy() {
-    this.conn?.db.close()
+    this.conn?.close()
   }
 }
 

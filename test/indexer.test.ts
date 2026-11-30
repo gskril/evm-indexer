@@ -42,7 +42,7 @@ const schema = {
   totals: table({ who: t.hex().primaryKey(), total: t.bigint().notNull() }),
   incs: table({ id: t.text().primaryKey(), who: t.hex().notNull(), amount: t.bigint().notNull(), block: t.bigint().notNull() }),
 }
-const CHAIN_KEYS = new Set(['ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'initialBlockRange', 'tipDistance', 'finality', 'useBloom'])
+const CHAIN_KEYS = new Set(['ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'initialBlockRange', 'maxChunkLogs', 'maxResponseBytes', 'concurrency', 'tipDistance', 'finality', 'useBloom'])
 function split(opts: Record<string, any>) {
   const chainOpts: Record<string, any> = {}
   const rest: Record<string, any> = {}
@@ -667,4 +667,86 @@ test('typed reader: between and nested predicates on bigint columns', async () =
   // Inner unqualified `amount` is item.amount (bigint), even though the outer table also has an int `amount`.
   const nested = await ix.db.selectFrom('other').select('id').where('id', 'in', (qb) => qb.selectFrom('item').select('id').where('amount', '>', 6n * 10n ** 20n)).orderBy('id').execute()
   expect(nested.length).toBe(2)
+})
+
+test('a too-many-results error shrinks the range only for that stretch; a block-range limit caps it', async () => {
+  // Dense logs in blocks 1..40, then sparse.
+  const c = chain(380, (i) => (i <= 40 || i % 50 === 0 ? [{ who: A, amount: BigInt(i) }] : []))
+  c.maxLogs = 10
+  c.finalizedLag = 0
+  const ix = indexer(c, { tipDistance: 1000, stopAtBlock: 380, initialBlockRange: 20 })
+  await ix.start()
+  expect((await state(ix)).totals).toEqual(truth(c).totals)
+  const spans = rangedLogFetches(c, 0).map((f) => Number(f.toBlock) - Number(f.fromBlock) + 1)
+  // After the dense stretch the range grows back past the ~10-block windows it needed there.
+  expect(Math.max(...spans.slice(-3))).toBeGreaterThan(40)
+  expect(spans.length).toBeLessThan(30) // stuck at ~9 blocks it would take ~45
+
+  const c2 = chain(380, (i) => (i % 7 === 0 ? [{ who: A, amount: BigInt(i) }] : []))
+  c2.maxRange = 25
+  c2.finalizedLag = 0
+  const ix2 = indexer(c2, { tipDistance: 1000, stopAtBlock: 380 })
+  await ix2.start()
+  expect((await state(ix2)).totals).toEqual(truth(c2).totals)
+  // Once the limit is known, no request exceeds it: only the first (concurrent) round can.
+  const oversized = rangedLogFetches(c2, 0).filter((f) => Number(f.toBlock) - Number(f.fromBlock) + 1 > 25)
+  expect(oversized.length).toBeLessThanOrEqual(4)
+})
+
+test('dense ranges are fetched and applied in bounded pieces, in order', async () => {
+  // 3 logs in every block, plus a provider result limit, so pieces end mid-range.
+  const c = chain(300, (i) => (i > 0 ? [{ who: A, amount: BigInt(i) }, { who: B, amount: 1n }, { who: A, amount: 2n }] : []))
+  c.maxLogs = 40
+  c.finalizedLag = 0
+  const seen: bigint[] = []
+  const ix = indexer(c, { tipDistance: 1000, stopAtBlock: 300, initialBlockRange: 120, maxChunkLogs: 50, concurrency: 3 }, (amount) => { if (amount > 2n) seen.push(amount) })
+  await ix.start()
+  expect((await state(ix)).totals).toEqual(truth(c).totals)
+  // Every block's first log was handled exactly once, in block order.
+  expect(seen).toEqual(Array.from({ length: 298 }, (_, k) => BigInt(k + 3)))
+  // No single fetch returned more than the result limit (pieces stayed small).
+  expect(rangedLogFetches(c, 0).length).toBeGreaterThan(300 * 3 / 50)
+})
+
+test('bounded backfill covers every address batch before advancing the cursor', async () => {
+  const addresses = Array.from({ length: 501 }, (_, i) => `0x${(i + 1).toString(16).padStart(40, '0')}` as const)
+  const c = chain(12, (i) => i > 0 ? [
+    { who: A, amount: BigInt(i * 3), address: addresses[0] },
+    { who: B, amount: BigInt(i * 3 + 1), address: addresses[500] },
+    { who: B, amount: BigInt(i * 3 + 2), address: addresses[500] },
+  ] : [])
+  c.maxLogs = 4
+  c.finalizedLag = 0
+  const seen: bigint[] = []
+  const ix = indexer(c, {
+    stopAtBlock: 12, initialBlockRange: 12, maxChunkLogs: 2, concurrency: 1,
+    contracts: { Counter: { abi: counterAbi, chain: 'local', address: addresses, startBlock: 0 } },
+  }, (amount) => { seen.push(amount) })
+  await ix.start()
+  expect(seen).toEqual(Array.from({ length: 36 }, (_, i) => BigInt(i + 3)))
+})
+
+test('oversized responses are aborted and refetched in smaller ranges; dense stretches size requests by density', async () => {
+  // A dense stretch (5 logs per block in 100..199) inside a sparse chain; no provider limits at all.
+  const c = chain(400, (i) => (i >= 100 && i < 200 ? Array.from({ length: 5 }, (_, k) => ({ who: k % 2 ? A : B, amount: BigInt(i * 10 + k) })) : i % 40 === 0 ? [{ who: A, amount: 1n }] : []))
+  c.finalizedLag = 0
+  // ~600 bytes per raw log: 30 KB allows ~50 logs per response.
+  const ix = indexer(c, { tipDistance: 1000, stopAtBlock: 400, initialBlockRange: 400, maxResponseBytes: 30_000 })
+  await ix.start()
+  expect((await state(ix)).totals).toEqual(truth(c).totals)
+  const errors = ix.chain('local').rpc.stats.errors
+  expect(Object.keys(errors).some((k) => k.includes('response size exceeded'))).toBe(true)
+})
+
+test('a single block over the response size limit is still read; the range estimate recovers from 1 block', async () => {
+  // Block 50 alone is ~60 logs (~36 KB) against a 20 KB response limit, so the range shrinks to one block.
+  const c = chain(400, (i) => (i === 50 ? Array.from({ length: 60 }, (_, k) => ({ who: k % 2 ? A : B, amount: BigInt(k + 1) })) : i % 25 === 0 ? [{ who: A, amount: 1n }] : []))
+  c.finalizedLag = 0
+  const ix = indexer(c, { tipDistance: 1000, stopAtBlock: 400, initialBlockRange: 64, maxResponseBytes: 20_000 })
+  await ix.start()
+  expect((await state(ix)).totals).toEqual(truth(c).totals)
+  const spans = rangedLogFetches(c, 0).map((f) => Number(f.toBlock) - Number(f.fromBlock) + 1)
+  expect(spans).toContain(1)
+  // After the one-block fetch the estimate grows again instead of staying at 1.
+  expect(Math.max(...spans.slice(spans.lastIndexOf(1)))).toBeGreaterThan(8)
 })
