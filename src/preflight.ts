@@ -14,7 +14,7 @@
  *   (EIP-4444 history expiry). We take a receipt with logs from that same era
  *   and require eth_getLogs over that block to return those logs.
  */
-import { HttpRpc, RpcError, hex } from './rpc.ts'
+import { HttpRpc, RpcError, hex, redact } from './rpc.ts'
 
 export class PreflightError extends Error {}
 
@@ -134,4 +134,4 @@ async function findReceiptWithLogs(rpc: HttpRpc, block: Block, name: string) {
   return undefined
 }
 
-export const redact = (url: string) => url.replace(/(\/v\d\/|\/)([A-Za-z0-9_-]{16,})/g, '$1***')
+export { redact }

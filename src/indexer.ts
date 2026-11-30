@@ -32,7 +32,7 @@ import {
 } from 'viem'
 
 import { bloomMayMatch } from './bloom.ts'
-import { Mutex } from './dialects.ts'
+import { Mutex, isPostgresUrl } from './dialects.ts'
 import { preflight, redact } from './preflight.ts'
 import { HeadWatcher, HttpRpc, type RawHeader, RpcError, hex, sleep } from './rpc.ts'
 import type { Database, Schema } from './schema.ts'
@@ -252,7 +252,7 @@ class ChainSync {
     this.cfg = { maxBlockRange: 100_000, initialBlockRange: 10_000, concurrency: 4, maxChunkLogs: 5_000, tipDistance: 10, pollingIntervalMs: 2_000, useBloom: true, ...config }
     this.id = config.id
     this.rangeEstimate = this.cfg.initialBlockRange
-    this.rpc = new HttpRpc({ urls: Array.isArray(config.rpc) ? config.rpc : [config.rpc], maxResponseBytes: config.maxResponseBytes ?? 8 * 1024 * 1024 })
+    this.rpc = new HttpRpc({ urls: Array.isArray(config.rpc) ? config.rpc : [config.rpc], maxResponseBytes: config.maxResponseBytes ?? 8 * 1024 * 1024, log: (m) => this.log(m) })
     this.placements = placements(ix.contracts, name)
     this.stopAt = config.stopAtBlock === undefined ? undefined : BigInt(config.stopAtBlock)
   }
@@ -1220,6 +1220,7 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
   private async run() {
     this._buildId ??= this.fingerprint().slice(2, 12)
     this._store ??= await Store.open(this.cfg.database, this.cfg.schema, { buildHash: this._buildId, pgSchema: this.cfg.databaseSchema, leaseMs: this.cfg.leaseMs, maxCacheRows: this.cfg.maxCacheRows, log: this.log })
+    this.log(`database: ${describeDatabase(this.cfg.database, this.cfg.databaseSchema)}`)
     const prevLive = this.store.liveBuild
     const inst = this.store.id !== this.buildId ? ` as instance ${this.store.id} (another process holds ${this.buildId})` : ''
     this.log(`build ${this.buildId}${inst}${prevLive && prevLive !== this.store.id ? `; live instance ${prevLive} keeps serving until this one catches up` : ''}`)
@@ -1379,3 +1380,14 @@ export function createIndexer<const S extends Schema, const Ch extends Record<st
   return new Indexer<S, C, Ch>(config)
 }
 export { redact }
+
+/** Backend and location for the startup log, without credentials. */
+function describeDatabase(database: string, pgSchema = 'public') {
+  if (!isPostgresUrl(database)) return `sqlite ${database}`
+  try {
+    const u = new URL(database)
+    return `postgres ${u.hostname}${u.port ? `:${u.port}` : ''}${u.pathname} (schema ${pgSchema})`
+  } catch {
+    return `postgres (schema ${pgSchema})`
+  }
+}
