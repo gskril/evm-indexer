@@ -5,7 +5,7 @@
  * can import the indexer's schema file and get fully typed queries:
  *
  *   import { Kysely, PostgresDialect } from 'kysely'
- *   import { type Database, IndexerPlugin } from 'evm-indexer/schema'
+ *   import { type Database, IndexerPlugin } from 'evm-indexer-t3/schema'
  *   import { schema } from './indexer/schema'
  *
  *   const db = new Kysely<Database<typeof schema>>({ dialect, plugins: [new IndexerPlugin(schema)] }) // { dialect: 'sqlite' } for SQLite

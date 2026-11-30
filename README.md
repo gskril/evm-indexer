@@ -4,7 +4,7 @@ A small, provider-agnostic EVM event indexer library for Bun. It uses only stand
 
 ```ts
 // schema.ts: no runtime dependencies, so your API can import it for typed queries
-import { t, table } from 'evm-indexer/schema'
+import { t, table } from 'evm-indexer-t3/schema'
 
 export const schema = {
   delegate: table(
@@ -17,7 +17,7 @@ export const schema = {
 
 ```ts
 // indexer.ts
-import { createIndexer } from 'evm-indexer'
+import { createIndexer } from 'evm-indexer-t3'
 import { schema } from './schema'
 
 const indexer = createIndexer({
@@ -58,7 +58,7 @@ The schema drives the types end to end. Columns are `t.text()`, `t.hex()` (lower
 
   ```ts
   import { Kysely, PostgresDialect } from 'kysely'
-  import { type Database, IndexerPlugin } from 'evm-indexer/schema'
+  import { type Database, IndexerPlugin } from 'evm-indexer-t3/schema'
   import { schema } from '../indexer/schema'
 
   const db = new Kysely<Database<typeof schema>>({ dialect: new PostgresDialect({ pool }), plugins: [new IndexerPlugin(schema)] })
