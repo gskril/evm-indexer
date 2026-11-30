@@ -15,7 +15,7 @@ Not published to npm. Install from git, pinned to a commit. A `prepare` script b
     - "evm-indexer-t3@git+https://github.com/gskril/evm-indexer-t3.git#<sha>"
   ```
 
-The Bun-only indexer (`evm-indexer-t3`) runs from source. `typescript` is a regular dependency because Bun doesn't install a git dependency's devDependencies before its `prepare` runs.
+The Bun-only indexer (`evm-indexer-t3`) runs from source. `typescript` is a regular dependency because Bun doesn't install a git dependency's devDependencies before its `prepare` runs. Installing with `--ignore-scripts` skips the build, and importing `evm-indexer-t3/schema` from Node then fails.
 
 ```ts
 // schema.ts: no runtime dependencies, so your API can import it for typed queries
