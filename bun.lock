@@ -6,11 +6,11 @@
       "name": "@local/evm-indexer",
       "dependencies": {
         "kysely": "^0.29.9",
+        "typescript": "5.9.3",
       },
       "devDependencies": {
         "bun-types": "^1.2.8",
         "marked": "^17",
-        "typescript": "5.9.3",
         "viem": "^2.41.2",
       },
       "peerDependencies": {

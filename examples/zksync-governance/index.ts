@@ -17,7 +17,7 @@ import {
   ZkProtocolGovernor,
   ZkToken,
   ZkTokenGovernor,
-} from '../../../zksync-governance/shared/src/contracts/index.ts'
+} from './contracts/index.ts'
 import { createIndexer } from '../../src/index.ts'
 import { schema } from './schema.ts'
 
