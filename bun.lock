@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "@local/evm-indexer",
+      "name": "evm-indexer-t3",
       "dependencies": {
         "kysely": "^0.29.9",
         "typescript": "5.9.3",
