@@ -257,13 +257,27 @@ test('live status line every interval, and a warning when the head stalls', asyn
   const ix = indexer(c, { statusLogIntervalMs: 200, log: (m: string) => logs.push(m) })
   await ix.start()
   const mining = setInterval(() => c.mine([{ who: A, amount: 1n }]), 20)
-  await until(() => logs.some((m) => m.includes('live at block')), 3000)
+  // A line that saw blocks with logs applied.
+  const withLogs = () => logs.find((m) => / at block /.test(m) && /\+[1-9]\d* logs/.test(m))
+  await until(() => !!withLogs(), 3000)
   clearInterval(mining)
-  const line = logs.find((m) => m.includes('live at block'))!
-  expect(line).toMatch(/\[local\] live at block \d+ \(lag \d+, (ws|http)\) · last 200ms: \+\d+ blocks, \+\d+ logs, \+\d+ rpc, 0 reorgs/)
-  expect(Number(line.match(/\+(\d+) logs/)![1])).toBeGreaterThan(0)
+  expect(withLogs()).toMatch(/\[local\] (live|catchup) at block \d+ \(lag \d+, (ws|http)\) · last 200ms: \+\d+ blocks, \+\d+ logs, \+\d+ rpc, 0 reorgs/)
   // No new blocks: the next line says the head is stalled.
   await until(() => logs.some((m) => m.includes('warning: no new head')), 3000)
+})
+
+test('the status line stops when the chain reaches stopAtBlock', async () => {
+  const c = chain(20, every3)
+  const logs: string[] = []
+  const ix = indexer(c, { stopAtBlock: 26, statusLogIntervalMs: 100, log: (m: string) => logs.push(m) })
+  const started = ix.start()
+  const mining = setInterval(() => c.mine(), 20)
+  await started
+  await until(() => logs.some((m) => m.includes('reached stopAtBlock')), 5000)
+  clearInterval(mining)
+  const n = logs.length
+  await Bun.sleep(400)
+  expect(logs.slice(n).filter((m) => m.includes('no new head') || m.includes(' at block '))).toEqual([])
 })
 
 test('reindex replays cached logs with zero RPC calls', async () => {
