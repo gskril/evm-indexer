@@ -25,6 +25,7 @@ function db() {
 
 const schema = {
   acct: table({ id: t.hex().primaryKey(), v: t.bigint().notNull() }),
+  named: table({ name: t.text().primaryKey(), v: t.int().notNull() }),
 }
 const open = (d: ReturnType<typeof db>, maxCacheRows = 0) => Store.open(d.database, schema, { buildHash: 'b1', pgSchema: d.pgSchema, maxCacheRows, log: () => {} })
 const hex = (i: number) => `0x${i.toString(16).padStart(40, '0')}` as const
@@ -70,5 +71,16 @@ test('a key filter rules out absent rows and keeps present ones', async () => {
   s = await open(d)
   for (let i = 0; i < 100; i++) expect((await s.find('acct', { id: hex(i) }))?.v).toBe(BigInt(i))
   for (let i = 100; i < 200; i++) expect(await s.find('acct', { id: hex(i) })).toBeUndefined()
+  await s.close()
+})
+
+test('text keys with lone surrogates match the stored (U+FFFD) value', async () => {
+  const d = db()
+  let s = await open(d)
+  await unit(s, () => s.insert('named', { name: 'x\uFFFDy', v: 9 }))
+  await s.close()
+  s = await open(d) // filter built by scanning
+  await unit(s, () => s.upsert('named', { name: 'x\uD800y', v: 1 }, (r) => ({ v: r.v + 1 })))
+  expect((await s.find('named', { name: 'x\uFFFDy' }))?.v).toBe(10)
   await s.close()
 })

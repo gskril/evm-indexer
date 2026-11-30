@@ -223,7 +223,7 @@ export class Store<S extends Schema = Schema> {
           const any = await sql`SELECT 1 FROM ${store.tableRef(t)} LIMIT 1`.execute(raw)
           if (any.rows.length === 0) {
             store.complete.add(t)
-            store.keyFilters.set(t, new KeyFilter())
+            if (store.filterable(t)) store.keyFilters.set(t, new KeyFilter())
           }
         }
         for (const r of await q.selectFrom('_meta').select(['key', 'value']).where('key', 'like', `cached_to:${id}:%`).execute()) {
@@ -537,6 +537,8 @@ export class Store<S extends Schema = Schema> {
         : t === 'json' ? JSON.parse(JSON.stringify(v, jsonReplacer))
         : t === 'hex' ? String(v).toLowerCase()
         : t === 'int' ? Number(v)
+        // Drivers bind lone surrogates as U+FFFD; normalize so keys match what's stored.
+        : t === 'text' ? wellFormed(String(v))
         : v
     }
     return out
@@ -596,7 +598,7 @@ export class Store<S extends Schema = Schema> {
    * Key filters are kept for tables whose primary-key columns page and compare reliably in SQL
    * (hex, text, int, bigint). Others (bool) always query.
    */
-  private filterable(table: string) {
+  filterable(table: string) {
     return this.pkCols[table]!.every((c) => ['hex', 'text', 'int', 'bigint'].includes(this.kinds[table]![c]!))
   }
   /** The table's key filter, built on first use by scanning its primary keys in pages. */
@@ -609,7 +611,10 @@ export class Store<S extends Schema = Schema> {
       const gen = this.keyFilterGen.get(table) ?? 0
       p = this.buildKeyFilter(table, gen)
       p.catch(() => {
-        if (this.keyFilterBuilds.get(table) === p) this.keyFilterBuilds.delete(table)
+        if (this.keyFilterBuilds.get(table) === p) {
+          this.keyFilterBuilds.delete(table)
+          this.keyFilterPending.delete(table)
+        }
       })
       this.keyFilterBuilds.set(table, p)
     }
@@ -657,7 +662,8 @@ export class Store<S extends Schema = Schema> {
       }
     }
     this.setCached(table, key, next)
-    if (next) {
+    // A key with a previous row is already in the filter (or the pending set).
+    if (next && !prev) {
       const f = this.keyFilters.get(table)
       if (f) f.add(key)
       else this.keyFilterPending.get(table)?.add(key)
@@ -961,13 +967,18 @@ export class Store<S extends Schema = Schema> {
     for (const t of Object.keys(this.schema)) {
       this.complete.add(t)
       this.dropKeyFilter(t)
-      this.keyFilters.set(t, new KeyFilter())
+      if (this.filterable(t)) this.keyFilters.set(t, new KeyFilter())
     }
   }
   /** Cheap liveness probe for /health. */
   async ping() {
     await sql`SELECT 1`.execute(this.base)
   }
+}
+
+const wellFormed = (s: string) => {
+  const w = s as string & { isWellFormed(): boolean; toWellFormed(): string }
+  return w.isWellFormed() ? s : w.toWellFormed()
 }
 
 /** Primary keys read per query when building a key filter. */
