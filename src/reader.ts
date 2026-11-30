@@ -1,0 +1,17 @@
+/**
+ * Typed read access to an indexer database from a separate (Bun) process, e.g. an API.
+ * For Node, use any Kysely dialect with `IndexerPlugin` from `evm-indexer-t3/schema`.
+ */
+import { Kysely } from 'kysely'
+
+import { BunPostgresDialect, BunSqliteDialect, isPostgresUrl } from './dialects.ts'
+import { type Database, IndexerPlugin, type Schema } from './schema.ts'
+
+export function createReader<S extends Schema>(schema: S, opts: { database: string; databaseSchema?: string; max?: number }): Kysely<Database<S>> {
+  const pg = isPostgresUrl(opts.database)
+  const db = new Kysely<Database<S>>({
+    dialect: pg ? new BunPostgresDialect(opts.database, { max: opts.max }) : new BunSqliteDialect(opts.database),
+    plugins: [new IndexerPlugin(schema, { dialect: pg ? 'postgres' : 'sqlite' })],
+  })
+  return pg && opts.databaseSchema ? db.withSchema(opts.databaseSchema) : db
+}

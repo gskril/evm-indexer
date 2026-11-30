@@ -1,0 +1,184 @@
+/**
+ * Kysely dialects on Bun's built-in drivers: bun:sqlite and Bun.SQL (Postgres).
+ * No extra runtime dependencies.
+ */
+import { Database } from 'bun:sqlite'
+import { SQL } from 'bun'
+import {
+  type CompiledQuery,
+  type DatabaseConnection,
+  type Dialect,
+  type Driver,
+  type Kysely,
+  PostgresAdapter,
+  PostgresIntrospector,
+  PostgresQueryCompiler,
+  type QueryResult,
+  SqliteAdapter,
+  SqliteIntrospector,
+  SqliteQueryCompiler,
+} from 'kysely'
+
+/** Serialises async critical sections within this process. */
+export class Mutex {
+  private tail: Promise<void> = Promise.resolve()
+  lock(): Promise<() => void> {
+    let release!: () => void
+    const next = new Promise<void>((r) => (release = r))
+    const prev = this.tail
+    this.tail = prev.then(() => next)
+    return prev.then(() => release)
+  }
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    const release = await this.lock()
+    try {
+      return await fn()
+    } finally {
+      release()
+    }
+  }
+}
+
+// ---------------------------------------------------------------- SQLite
+
+// bun:sqlite waits for file locks synchronously, which would freeze the event loop if two
+// connections to one file in this process waited on each other. One mutex per file instead.
+const fileMutexes = new Map<string, Mutex>()
+
+class BunSqliteConnection implements DatabaseConnection {
+  private stmts = new Map<string, ReturnType<Database['prepare']>>()
+  constructor(readonly db: Database) {}
+  async executeQuery<R>(q: CompiledQuery): Promise<QueryResult<R>> {
+    let stmt = this.stmts.get(q.sql)
+    if (!stmt) {
+      if (this.stmts.size > 1000) this.stmts.clear()
+      stmt = this.db.prepare(q.sql)
+      this.stmts.set(q.sql, stmt)
+    }
+    const params = q.parameters.map((p) => (typeof p === 'boolean' ? (p ? 1 : 0) : p)) as any[]
+    if (stmt.columnNames.length > 0) return { rows: stmt.all(...params) as R[] }
+    const r = stmt.run(...params)
+    // DDL can invalidate cached statements.
+    if (/^\s*(create|drop|alter)\b/i.test(q.sql)) this.stmts.clear()
+    return { rows: [], numAffectedRows: BigInt(r.changes), insertId: BigInt(r.lastInsertRowid) }
+  }
+  // biome-ignore lint/correctness/useYield: streaming is not supported
+  async *streamQuery(): AsyncIterableIterator<QueryResult<never>> {
+    throw new Error('streaming is not supported')
+  }
+}
+
+class BunSqliteDriver implements Driver {
+  private conn?: BunSqliteConnection
+  private mutex: Mutex
+  private release?: () => void
+  constructor(private path: string) {
+    const shared = path !== ':memory:' && path !== ''
+    this.mutex = shared ? (fileMutexes.get(path) ?? fileMutexes.set(path, new Mutex()).get(path)!) : new Mutex()
+  }
+  async init() {
+    const db = new Database(this.path, { create: true })
+    db.run('PRAGMA journal_mode = WAL')
+    db.run('PRAGMA synchronous = NORMAL')
+    db.run('PRAGMA busy_timeout = 5000')
+    this.conn = new BunSqliteConnection(db)
+  }
+  async acquireConnection() {
+    this.release = await this.mutex.lock()
+    return this.conn!
+  }
+  async beginTransaction(c: DatabaseConnection) {
+    // IMMEDIATE takes the write lock up front, so two processes never deadlock upgrading.
+    await c.executeQuery({ sql: 'BEGIN IMMEDIATE', parameters: [], query: undefined as never, queryId: undefined as never })
+  }
+  async commitTransaction(c: DatabaseConnection) {
+    await c.executeQuery({ sql: 'COMMIT', parameters: [], query: undefined as never, queryId: undefined as never })
+  }
+  async rollbackTransaction(c: DatabaseConnection) {
+    if ((c as BunSqliteConnection).db.inTransaction) await c.executeQuery({ sql: 'ROLLBACK', parameters: [], query: undefined as never, queryId: undefined as never })
+  }
+  async releaseConnection() {
+    const r = this.release
+    this.release = undefined
+    r?.()
+  }
+  async destroy() {
+    this.conn?.db.close()
+  }
+}
+
+export class BunSqliteDialect implements Dialect {
+  constructor(private path: string) {}
+  createAdapter() { return new SqliteAdapter() }
+  createDriver() { return new BunSqliteDriver(this.path) }
+  createIntrospector(db: Kysely<any>) { return new SqliteIntrospector(db) }
+  createQueryCompiler() { return new SqliteQueryCompiler() }
+}
+
+// ---------------------------------------------------------------- Postgres
+
+class BunPgConnection implements DatabaseConnection {
+  private reserved?: Awaited<ReturnType<SQL['reserve']>>
+  constructor(private pool: SQL) {}
+  private get target(): { unsafe: SQL['unsafe'] } {
+    return this.reserved ?? this.pool
+  }
+  async executeQuery<R>(q: CompiledQuery): Promise<QueryResult<R>> {
+    const res: any = await this.target.unsafe(q.sql, q.parameters as any[])
+    const rows = [...res] as R[]
+    const affected = res.affectedRows ?? res.count
+    return { rows, numAffectedRows: affected === undefined || affected === null ? undefined : BigInt(affected) }
+  }
+  async begin() {
+    const r = await this.pool.reserve()
+    try {
+      await r.unsafe('BEGIN')
+    } catch (e) {
+      // Kysely won't call rollback for a transaction that never started; give the connection back.
+      r.release()
+      throw e
+    }
+    this.reserved = r
+  }
+  async end(sql: 'COMMIT' | 'ROLLBACK') {
+    const r = this.reserved
+    if (!r) return
+    try {
+      await r.unsafe(sql)
+    } finally {
+      this.reserved = undefined
+      r.release()
+    }
+  }
+  // biome-ignore lint/correctness/useYield: streaming is not supported
+  async *streamQuery(): AsyncIterableIterator<QueryResult<never>> {
+    throw new Error('streaming is not supported')
+  }
+}
+
+class BunPgDriver implements Driver {
+  readonly pool: SQL
+  constructor(url: string, max: number) {
+    this.pool = new SQL({ url, max })
+  }
+  async init() {}
+  // Plain queries share the pool; a transaction reserves one connection until it ends.
+  async acquireConnection() { return new BunPgConnection(this.pool) }
+  async beginTransaction(c: DatabaseConnection) { await (c as BunPgConnection).begin() }
+  async commitTransaction(c: DatabaseConnection) { await (c as BunPgConnection).end('COMMIT') }
+  async rollbackTransaction(c: DatabaseConnection) { await (c as BunPgConnection).end('ROLLBACK') }
+  async releaseConnection() {}
+  async destroy() { await this.pool.close() }
+}
+
+export class BunPostgresDialect implements Dialect {
+  constructor(private url: string, private opts: { max?: number } = {}) {}
+  createAdapter() { return new PostgresAdapter() }
+  createDriver() { return new BunPgDriver(this.url, this.opts.max ?? 10) }
+  createIntrospector(db: Kysely<any>) { return new PostgresIntrospector(db) }
+  createQueryCompiler() { return new PostgresQueryCompiler() }
+}
+
+export function isPostgresUrl(s: string) {
+  return /^postgres(ql)?:\/\//.test(s)
+}

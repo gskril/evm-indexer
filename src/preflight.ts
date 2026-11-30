@@ -86,6 +86,15 @@ export async function preflight(opts: {
   }
 }
 
+/**
+ * Transaction types whose sender nonce is the account nonce and increments: legacy, 2930, 1559,
+ * 4844, 7702, and zkSync's EIP-712 (0x71). L2 system/deposit types are excluded because their
+ * `nonce` field is not the sender's account nonce: OP deposits (0x7e), zkSync priority (0xff), and
+ * Arbitrum's 0x64-0x6a (every Arbitrum block starts with an ArbOS internal tx, type 0x6a from
+ * 0x…0a4b05, nonce 0, which never increments).
+ */
+const USER_TX_TYPES = new Set(['0x0', '0x1', '0x2', '0x3', '0x4', '0x71'])
+
 async function findBlockWithTx(rpc: HttpRpc, from: bigint, name: string) {
   // Scan forward from the start block for a regular (non-system) transaction.
   for (let b = from; b < from + 200n; b += 10n) {
@@ -95,7 +104,7 @@ async function findBlockWithTx(rpc: HttpRpc, from: bigint, name: string) {
       if (blk instanceof RpcError) throw new PreflightError(`${name}: eth_getBlockByNumber failed: ${blk.message}`)
       if (blk === null) throw new PreflightError(`${name}: block history unavailable (block ${b} returned null)`)
       const tx = blk.transactions.find(
-        (t) => t.from && !/^0x0+$/.test(t.from) && !/^0x0+8001$/i.test(t.from) && t.type !== '0xff' && t.type !== '0x7e',
+        (t) => t.from && !/^0x0+$/.test(t.from) && !/^0x0+8001$/i.test(t.from) && (t.type === undefined || USER_TX_TYPES.has(t.type)),
       )
       if (tx) return { block: blk, tx }
     }
@@ -103,15 +112,24 @@ async function findBlockWithTx(rpc: HttpRpc, from: bigint, name: string) {
   throw new PreflightError(`${name}: could not find any transaction near block ${from} to verify archive state`)
 }
 
+/**
+ * A receipt with logs near `block`, to check that eth_getLogs still serves that history.
+ * User txs first (L2 system/deposit txs usually have no logs); looks a few blocks ahead
+ * when the first block has none.
+ */
 async function findReceiptWithLogs(rpc: HttpRpc, block: Block, name: string) {
-  const txs = block.transactions.slice(0, 10)
-  const receipts = await rpc.batch<any>(txs.map((t) => ({ method: 'eth_getTransactionReceipt', params: [t.hash] })))
-  for (let i = 0; i < receipts.length; i++) {
-    const r = receipts[i]
-    if (r instanceof RpcError || r === null) {
-      throw new PreflightError(`${name}: receipt for ${txs[i]!.hash} unavailable (pruned history?)`)
+  let blk: Block | null = block
+  for (let i = 0; i < 5 && blk; i++) {
+    const user = blk.transactions.filter((t) => t.type === undefined || USER_TX_TYPES.has(t.type))
+    const txs = [...user, ...blk.transactions.filter((t) => !user.includes(t))].slice(0, 20)
+    const receipts = await rpc.batch<any>(txs.map((t) => ({ method: 'eth_getTransactionReceipt', params: [t.hash] })))
+    for (let j = 0; j < receipts.length; j++) {
+      const r = receipts[j]
+      if (r instanceof RpcError || r === null) throw new PreflightError(`${name}: receipt for ${txs[j]!.hash} unavailable (pruned history?)`)
+      if (r.logs.length > 0) return { txHash: r.transactionHash, blockNumber: BigInt(r.blockNumber), logCount: r.logs.length }
     }
-    if (r.logs.length > 0) return { txHash: r.transactionHash, blockNumber: BigInt(r.blockNumber), logCount: r.logs.length }
+    const next: Block | null = await rpc.request<Block | null>('eth_getBlockByNumber', [hex(BigInt(blk.number) + 1n), true]).catch(() => null)
+    blk = next
   }
   return undefined
 }

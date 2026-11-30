@@ -1,47 +1,54 @@
 /**
- * Store on top of SQLite (bun:sqlite) or Postgres (Bun.SQL). The engine and
- * handlers only see this class; the backend is chosen from the `database`
- * string (a postgres:// URL, or a SQLite file path).
+ * Store on Kysely, over SQLite (bun:sqlite) or Postgres (Bun.SQL). The engine and
+ * handlers only see this class; the backend is chosen from the `database` string
+ * (a postgres:// URL, or a SQLite file path).
  *
  * Writes:
- * - Handler writes go to an in-memory unit of work and are flushed, together
- *   with the raw-log cache, block hashes, coverage and the sync cursor, in ONE
- *   batched transaction per chunk. A crash never leaves derived state ahead of
- *   or behind the cursor, and Postgres sees a few large statements per chunk
- *   instead of one round trip per handler call.
+ * - Handler writes go to an in-memory unit of work and are flushed, together with
+ *   the raw-log cache, block hashes, coverage and the sync cursor, in ONE batched
+ *   transaction per chunk. A crash never leaves derived state ahead of or behind
+ *   the cursor.
  * - Rows read or written stay in an in-memory cache. While a table's cache is
  *   complete (it started empty and nothing has been evicted), a miss means "no
  *   such row" and costs no query, which keeps backfill and rebuilds fast.
- * - Writes in blocks above the finalized block record the previous row in
+ * - Writes in blocks above the chain's finalized block record the previous row in
  *   `_undo`, so a reorg can be reverted exactly.
  *
  * Deployments (several processes may share one database, e.g. during a
  * zero-downtime deploy):
- * - Each instance owns its tables, `<table>__<instance>`, plus its own undo
- *   log, block hashes, factory children and pending (unfinalized) logs. An
- *   instance id is the build hash, with a suffix if another live process
- *   already holds that build's tables (lease + heartbeat in `_builds`).
- * - Readers query plain views, `<table>`, which point at the live instance.
- *   Views are swapped atomically when a new instance reaches the chain head;
- *   the most recently started instance wins, so an old process can't take
- *   them back.
+ * - Each instance owns its tables, `<table>__<instance>`, plus its own undo log,
+ *   block hashes, factory children and pending (unfinalized) logs. An instance id
+ *   is the build hash, with a suffix if another live process already holds that
+ *   build's tables (lease + heartbeat in `_builds`).
+ * - Readers query plain views, `<table>`, which point at the live instance. Views
+ *   are swapped atomically when a new instance reaches the head of every chain;
+ *   the most recently started instance wins.
  * - `_logs`, `_coverage` and `_rpc_cache` are shared caches. `_logs` and
- *   `_coverage` only ever hold finalized data, so a reorg seen by one process
- *   never changes what another process reads; unfinalized logs live in
- *   `_pending_logs` and move into `_logs` once finalized.
+ *   `_coverage` only ever hold finalized data, so a reorg seen by one process never
+ *   changes what another reads; unfinalized logs live in `_pending_logs` until
+ *   they are finalized.
+ *
+ * Every per-chain table carries `chain_id`.
  */
-import { type Backend, PostgresBackend, type Queryable, type Row, SqliteBackend, isPostgresUrl } from './backend.ts'
+import { type ColumnType, type Generated, Kysely, type RawBuilder, type Transaction, sql } from 'kysely'
 
-export type { Row }
-export type ColumnType = 'text' | 'hex' | 'bigint' | 'int' | 'bool' | 'json'
-export type TableDef = {
-  columns: Record<string, ColumnType>
-  primaryKey: string | string[]
-  indexes?: string[][]
-}
-export type Schema = Record<string, TableDef>
+import { BunPostgresDialect, BunSqliteDialect, isPostgresUrl } from './dialects.ts'
+import {
+  type ColumnKind,
+  type Database,
+  IndexerPlugin,
+  type Insert,
+  type Key,
+  type Patch,
+  type Row,
+  type Schema,
+  decodeValue,
+  encodeSqliteBigint,
+  jsonReplacer,
+} from './schema.ts'
+
 /** What handlers get as `db`. */
-export type Db = Pick<Store, 'find' | 'insert' | 'upsert' | 'update' | 'delete'>
+export type Db<S extends Schema> = Pick<Store<S>, 'find' | 'insert' | 'upsert' | 'update' | 'delete'>
 
 export type LogRow = { block: bigint; logIndex: number; blockHash: string; ts: bigint; txHash: string; address: string; topics: string[]; data: string }
 export type CoverageFilter = { key: string; from: bigint; to: bigint }
@@ -58,43 +65,58 @@ export type StoreOptions = {
   log?: (msg: string) => void
 }
 
-const FORMAT = '2'
-// bigint columns are fixed-width text in SQLite so ORDER BY / comparisons work
-// (INTEGER is only 64-bit; token amounts overflow it). Postgres uses numeric(78,0).
-const BIG_WIDTH = 80
-function encBig(v: bigint): string {
-  if (v < 0n) return '-' + (10n ** BigInt(BIG_WIDTH) + v).toString().padStart(BIG_WIDTH, '0')
-  return v.toString().padStart(BIG_WIDTH, '0')
+// int8 columns come back as strings from Postgres.
+type Num = ColumnType<number | string, number, number>
+type LogTable = { chain_id: Num; block: Num; log_index: Num; block_hash: string; ts: Num; tx_hash: string; address: string; topics: string; data: string }
+type Internal = {
+  _meta: { key: string; value: string }
+  _builds: { id: string; hash: string; owner: string; created_at: Num; started_at: Num; heartbeat_at: Num; tables: string }
+  _undo: { seq: Generated<number>; build: string; chain_id: Num; block: Num; tbl: string; pk: string; prev: string | null }
+  _blocks: { build: string; chain_id: Num; number: Num; hash: string }
+  _logs: LogTable
+  _pending_logs: LogTable & { build: string }
+  _rpc_cache: { key: string; result: string }
+  _children: { build: string; chain_id: Num; address: string; contract: string; block: Num }
+  _coverage: { chain_id: Num; filter: string; from: Num; to: Num }
 }
-function decBig(s: string): bigint {
-  if (s.startsWith('-')) return BigInt(s.slice(1)) - 10n ** BigInt(BIG_WIDTH)
-  return BigInt(s)
-}
-const jsonReplacer = (_: string, v: unknown) => (typeof v === 'bigint' ? v.toString() : v)
-const PG_TYPE: Record<ColumnType, string> = { text: 'text', hex: 'text', bigint: 'numeric(78,0)', int: 'bigint', bool: 'boolean', json: 'jsonb' }
-const PG_CAST: Record<ColumnType, string> = { text: 'text', hex: 'text', bigint: 'numeric', int: 'int8', bool: 'boolean', json: 'text::jsonb' }
-const LOG_COLS = ['block', 'log_index', 'block_hash', 'ts', 'tx_hash', 'address', 'topics', 'data']
-const LOG_CASTS = ['int8', 'int4', 'text', 'int8', 'text', 'text', 'text', 'text']
 
-type Dirty = { kind: 'insert' | 'upsert' | 'delete'; row: Row | null }
+const FORMAT = '4'
+const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/
+const PG_TYPE: Record<ColumnKind, string> = { text: 'text', hex: 'text', bigint: 'numeric(78,0)', int: 'bigint', bool: 'boolean', json: 'jsonb' }
+const PG_ARRAY: Record<ColumnKind, [string, string]> = { text: ['text[]', ''], hex: ['text[]', ''], bigint: ['numeric[]', ''], int: ['int8[]', ''], bool: ['boolean[]', ''], json: ['text[]', '::jsonb'] }
+const LOG_COLS = ['chain_id', 'block', 'log_index', 'block_hash', 'ts', 'tx_hash', 'address', 'topics', 'data'] as const
+const LOG_KINDS: ColumnKind[] = ['int', 'int', 'int', 'text', 'int', 'text', 'text', 'text', 'text']
 
-export class Store {
-  readonly backend: Backend
+type Dirty = { kind: 'insert' | 'upsert' | 'delete'; row: Record<string, unknown> }
+type AnyRow = Record<string, unknown>
+type Exec = Kysely<Internal> | Transaction<Internal>
+
+export class Store<S extends Schema = Schema> {
+  /** Internal-table query builder (schema-qualified on Postgres). */
+  readonly k: Kysely<Internal>
+  readonly dialect: 'sqlite' | 'postgres'
   readonly id: string
+  /** Lease token: identifies this process as the holder of the instance's tables. */
+  readonly owner = crypto.randomUUID()
+  /** Set when another process has taken over this instance's tables; every write then fails. */
+  leaseLost = false
+  /** Block currently being processed; undo entries are recorded when it is above the unit's finalized block. */
   currentBlock = 0n
-  finalized = 0n
-  /** Highest block whose logs (for this instance's filters) are in the shared `_logs` cache. */
-  cachedTo?: bigint
+  private base: Kysely<any>
+  private pgSchema: string
+  private unitChain?: { chainId: number; finalized: bigint }
+  private cachedTo = new Map<number, bigint>()
   private _liveBuild?: string
   private startedAt = Date.now()
   private heartbeat?: ReturnType<typeof setInterval>
   private pkCols: Record<string, string[]> = {}
+  private kinds: Record<string, Record<string, ColumnKind>> = {}
   private leaseMs: number
   private maxCacheRows: number
   private log: (msg: string) => void
+  private _reader?: Kysely<Database<S>>
   // unit of work
-  private inUnit = false
-  private cache = new Map<string, Map<string, Row | null>>()
+  private cache = new Map<string, Map<string, AnyRow | null>>()
   private cacheRows = 0
   private complete = new Set<string>()
   private dirty = new Map<string, Map<string, Dirty>>()
@@ -102,89 +124,124 @@ export class Store {
   private undoSeen = new Set<string>()
   private logs: LogRow[] = []
   private pending: LogRow[] = []
-  private ops: ((q: Queryable) => Promise<void>)[] = []
+  private ops: ((q: Transaction<Internal>) => Promise<void>)[] = []
   private metaWrites = new Map<string, string>()
   private hashWrites = new Map<bigint, string>()
+  private pendingCachedTo?: bigint
 
-  private constructor(backend: Backend, readonly schema: Schema, id: string, opts: StoreOptions) {
-    this.backend = backend
+  private constructor(base: Kysely<any>, dialect: 'sqlite' | 'postgres', readonly schema: S, id: string, opts: StoreOptions) {
+    this.base = base
+    this.dialect = dialect
+    this.pgSchema = opts.pgSchema ?? 'public'
+    this.k = (dialect === 'postgres' ? base.withSchema(this.pgSchema) : base) as Kysely<Internal>
     this.id = id
     this.leaseMs = opts.leaseMs ?? 30_000
     this.maxCacheRows = opts.maxCacheRows ?? 250_000
     this.log = opts.log ?? (() => {})
-    for (const [name, def] of Object.entries(schema)) this.pkCols[name] = Array.isArray(def.primaryKey) ? def.primaryKey : [def.primaryKey]
+    for (const [name, def] of Object.entries(schema)) {
+      this.pkCols[name] = def.primaryKey
+      this.kinds[name] = Object.fromEntries(Object.entries(def.columns).map(([c, col]) => [c, col.kind]))
+    }
   }
 
   /** Open the database, create shared tables, and claim an instance (table set) for this build. */
-  static async open(database: string, schema: Schema, opts: StoreOptions): Promise<Store> {
-    if (!/^[a-z0-9]+$/.test(opts.buildHash)) throw new Error(`invalid build hash ${opts.buildHash}`)
-    for (const name of Object.keys(schema)) {
+  static async open<S extends Schema>(database: string, schema: S, opts: StoreOptions): Promise<Store<S>> {
+    if (!/^[a-z0-9]{1,16}$/.test(opts.buildHash)) throw new Error(`invalid build hash ${opts.buildHash}`)
+    for (const [name, def] of Object.entries(schema)) {
       if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(name) || name.includes('__')) throw new Error(`invalid table name ${name}`)
+      // Physical names are `<table>__<instance>` (+ `_pk`) and must stay under Postgres's 63-byte limit.
+      if (name.length > 40) throw new Error(`table name ${name} is longer than 40 characters`)
+      for (const c of Object.keys(def.columns)) if (!IDENT.test(c)) throw new Error(`invalid column name ${name}.${c}`)
     }
-    const backend: Backend = isPostgresUrl(database) ? new PostgresBackend(database, opts.pgSchema) : new SqliteBackend(database)
+    const pgSchema = opts.pgSchema ?? 'public'
+    if (!IDENT.test(pgSchema)) throw new Error(`invalid schema name ${pgSchema}`)
+    const pg = isPostgresUrl(database)
+    const base = new Kysely<any>({ dialect: pg ? new BunPostgresDialect(database) : new BunSqliteDialect(database) })
     const leaseMs = opts.leaseMs ?? 30_000
     const now = Date.now()
-    let store!: Store
-    await backend.tx(async (q) => {
-      if (backend instanceof PostgresBackend) await q.run(`CREATE SCHEMA IF NOT EXISTS "${backend.schema}"`)
-      await createShared(backend, q)
-      const fmt = (await q.all(`SELECT value FROM ${backend.name('_meta')} WHERE key = 'format'`))[0]?.value
-      if (fmt === undefined) {
-        const any = await q.all(`SELECT 1 FROM ${backend.name('_meta')} LIMIT 1`)
-        if (any.length > 0) throw new Error('database was created by an older version of this library; use a new database')
-        await q.run(`INSERT INTO ${backend.name('_meta')} (key, value) VALUES ('format', ?)`, [FORMAT])
-      } else if (fmt !== FORMAT) throw new Error(`unsupported database format ${fmt}`)
+    let store!: Store<S>
+    try {
+      await base.transaction().execute(async (raw) => {
+        if (pg) {
+          await sql`SELECT pg_advisory_xact_lock(${lockKey(pgSchema)}::bigint)`.execute(raw)
+          await sql`CREATE SCHEMA IF NOT EXISTS ${sql.id(pgSchema)}`.execute(raw)
+        }
+        const q = (pg ? raw.withSchema(pgSchema) : raw) as unknown as Transaction<Internal>
+        await createShared(q, pg)
+        const fmt = (await q.selectFrom('_meta').select('value').where('key', '=', 'format').executeTakeFirst())?.value
+        if (fmt === undefined) {
+          if (await q.selectFrom('_meta').select('key').limit(1).executeTakeFirst()) throw new Error('database was created by an older version of this library; use a new database')
+          await q.insertInto('_meta').values({ key: 'format', value: FORMAT }).execute()
+        } else if (fmt !== FORMAT) throw new Error(`unsupported database format ${fmt} (expected ${FORMAT}); use a new database`)
 
-      // Claim an instance: reuse this build's tables if no live process holds them (restart /
-      // rollback), else take a fresh set (another process with the same build is still running).
-      const rows = await q.all(`SELECT id, heartbeat_at FROM ${backend.name('_builds')} WHERE hash = ?`, [opts.buildHash])
-      const free = rows.filter((r) => now - Number(r.heartbeat_at) > leaseMs)
-      let id: string
-      if (free.length > 0) {
-        const cursors = await Promise.all(free.map(async (r) => BigInt((await q.all(`SELECT value FROM ${backend.name('_meta')} WHERE key = ?`, [`cursor:${r.id}`]))[0]?.value ?? -1)))
-        id = free[cursors.indexOf(cursors.reduce((a, b) => (b > a ? b : a)))]!.id
-      } else {
-        const taken = new Set(rows.map((r) => r.id))
-        id = opts.buildHash
-        for (let n = 1; taken.has(id); n++) id = `${opts.buildHash}r${n}`
-      }
-      store = new Store(backend, schema, id, opts)
-      store.startedAt = now
-      await q.run(
-        `INSERT INTO ${backend.name('_builds')} (id, hash, created_at, started_at, heartbeat_at, tables) VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT (id) DO UPDATE SET started_at = excluded.started_at, heartbeat_at = excluded.heartbeat_at, tables = excluded.tables`,
-        [id, opts.buildHash, now, now, now, JSON.stringify(Object.keys(schema))],
-      )
-      await store.createTables(q)
-      for (const t of Object.keys(schema)) {
-        if ((await q.all(`SELECT 1 FROM ${store.table(t)} LIMIT 1`)).length === 0) store.complete.add(t)
-      }
-      const cached = (await q.all(`SELECT value FROM ${backend.name('_meta')} WHERE key = ?`, [`cached_to:${id}`]))[0]?.value
-      store.cachedTo = cached === undefined ? undefined : BigInt(cached)
-      store._liveBuild = (await q.all(`SELECT value FROM ${backend.name('_meta')} WHERE key = 'live_build'`))[0]?.value
-    }, { lock: true })
-    store.heartbeat = setInterval(() => void store.beat(), Math.max(1000, Math.floor(leaseMs / 3)))
+        // Claim an instance: reuse this build's tables if no live process holds them (restart /
+        // rollback), else take a fresh set (another process with the same build is still running).
+        const rows = await q.selectFrom('_builds').select(['id', 'heartbeat_at']).where('hash', '=', opts.buildHash).execute()
+        const free = rows.filter((r) => now - Number(r.heartbeat_at) > leaseMs)
+        let id: string
+        if (free.length > 0) {
+          // Prefer the most advanced one (sum of chain cursors as a rough measure).
+          const score = async (bid: string) => (await q.selectFrom('_meta').select('value').where('key', 'like', `cursor:${bid}:%`).execute()).reduce((a, r) => a + BigInt(r.value), 0n)
+          const scores = await Promise.all(free.map((r) => score(r.id)))
+          id = free[scores.indexOf(scores.reduce((a, b) => (b > a ? b : a)))]!.id
+        } else {
+          const taken = new Set(rows.map((r) => r.id))
+          id = opts.buildHash
+          for (let n = 1; taken.has(id); n++) id = `${opts.buildHash}r${n}`
+        }
+        store = new Store(base, pg ? 'postgres' : 'sqlite', schema, id, opts)
+        store.startedAt = now
+        const tables = JSON.stringify(Object.keys(schema))
+        await q
+          .insertInto('_builds')
+          .values({ id, hash: opts.buildHash, owner: store.owner, created_at: now, started_at: now, heartbeat_at: now, tables })
+          .onConflict((oc) => oc.column('id').doUpdateSet({ owner: store.owner, started_at: now, heartbeat_at: now, tables }))
+          .execute()
+        await store.createTables(raw)
+        for (const t of Object.keys(schema)) {
+          const any = await sql`SELECT 1 FROM ${store.tableRef(t)} LIMIT 1`.execute(raw)
+          if (any.rows.length === 0) store.complete.add(t)
+        }
+        for (const r of await q.selectFrom('_meta').select(['key', 'value']).where('key', 'like', `cached_to:${id}:%`).execute()) {
+          store.cachedTo.set(Number(r.key.split(':')[2]), BigInt(r.value))
+        }
+        store._liveBuild = (await q.selectFrom('_meta').select('value').where('key', '=', 'live_build').executeTakeFirst())?.value
+      })
+    } catch (e) {
+      await base.destroy()
+      throw e
+    }
+    store.heartbeat = setInterval(() => void store.beat(), Math.max(500, Math.floor(leaseMs / 3)))
     store.heartbeat.unref?.()
     return store
   }
 
-  private async createTables(q: Queryable) {
-    const pg = this.backend.dialect === 'postgres'
+  private async createTables(raw: Transaction<any>) {
+    const pg = this.dialect === 'postgres'
+    const ddl = pg ? raw.schema.withSchema(this.pgSchema) : raw.schema
     for (const [name, def] of Object.entries(this.schema)) {
-      const cols = Object.entries(def.columns).map(([c, t]) => `"${c}" ${pg ? PG_TYPE[t] : t === 'int' || t === 'bool' ? 'INTEGER' : 'TEXT'}`)
-      await q.run(`CREATE TABLE IF NOT EXISTS ${this.table(name)} (${cols.join(', ')}, PRIMARY KEY (${this.pkCols[name]!.map((c) => `"${c}"`).join(', ')}))`)
-      for (const idx of def.indexes ?? []) {
+      let ct = ddl.createTable(this.phys(name)).ifNotExists()
+      for (const [c, col] of Object.entries(def.columns)) {
+        const type = pg ? PG_TYPE[col.kind as ColumnKind] : col.kind === 'int' || col.kind === 'bool' ? 'integer' : 'text'
+        ct = ct.addColumn(c, sql.raw(type) as any, (b) => (col.isNotNull ? b.notNull() : b))
+      }
+      await ct.addPrimaryKeyConstraint(`${this.phys(name)}_pk`.slice(0, 60), def.primaryKey as any).execute()
+      for (const idx of def.indexes as string[][]) {
         let iname = `${this.phys(name)}_${idx.join('_')}`
         if (iname.length > 60) iname = `${this.phys(name).slice(0, 40)}_${hashStr(iname)}`
-        await q.run(`CREATE INDEX IF NOT EXISTS "${iname}" ON ${this.table(name)} (${idx.map((c) => `"${c}"`).join(', ')})`)
+        await ddl.createIndex(iname).ifNotExists().on(this.phys(name)).columns(idx).execute()
       }
     }
   }
 
   private async beat() {
     try {
-      await this.backend.run(`UPDATE ${this.n('_builds')} SET heartbeat_at = ? WHERE id = ?`, [Date.now(), this.id])
-      this._liveBuild = (await this.backend.all(`SELECT value FROM ${this.n('_meta')} WHERE key = 'live_build'`))[0]?.value
+      const r = await this.k.updateTable('_builds').set({ heartbeat_at: Date.now() }).where('id', '=', this.id).where('owner', '=', this.owner).executeTakeFirst()
+      if (r.numUpdatedRows === 0n && !this.leaseLost) {
+        this.leaseLost = true
+        this.log(`lost the lease on instance ${this.id}: another process took over its tables`)
+      }
+      this._liveBuild = (await this.k.selectFrom('_meta').select('value').where('key', '=', 'live_build').executeTakeFirst())?.value
     } catch (e) {
       this.log(`heartbeat failed: ${(e as Error).message}`)
     }
@@ -194,31 +251,78 @@ export class Store {
   async release() {
     clearInterval(this.heartbeat)
     this.heartbeat = undefined
-    await this.backend.run(`UPDATE ${this.n('_builds')} SET heartbeat_at = 0 WHERE id = ?`, [this.id]).catch(() => {})
+    await this.k.updateTable('_builds').set({ heartbeat_at: 0 }).where('id', '=', this.id).where('owner', '=', this.owner).execute().catch(() => {})
   }
   async close() {
     await this.release()
-    await this.backend.close()
+    await this.base.destroy()
+  }
+
+  /**
+   * Fencing: inside a write transaction, confirm this process still holds the lease (a process
+   * that stalled past `leaseMs` may have been replaced). Row-locked on Postgres, so a takeover
+   * can't commit in between.
+   */
+  private async assertLease(q: Transaction<Internal>) {
+    let sel = q.selectFrom('_builds').select('owner').where('id', '=', this.id)
+    if (this.dialect === 'postgres') sel = sel.forUpdate()
+    const r = await sel.executeTakeFirst()
+    if (r?.owner !== this.owner) {
+      this.leaseLost = true
+      throw new LeaseLostError(`instance ${this.id} was taken over by another process; refusing to write`)
+    }
   }
 
   // ---------- names ----------
-  private n(name: string) {
-    return this.backend.name(name)
-  }
-  /** Physical table name backing logical `table` for this instance (unquoted). */
+  /** Physical table name backing logical `table` for this instance (unquoted, unqualified). */
   phys(table: string) {
     return `${table}__${this.id}`
   }
-  /** Quoted, qualified physical table for raw SQL. */
-  table(table: string) {
-    return this.n(this.phys(table))
+  private qualified(name: string) {
+    return this.dialect === 'postgres' ? `${this.pgSchema}.${name}` : name
   }
-  /** Quoted, qualified public view for raw SQL. */
-  view(table: string) {
-    return this.n(table)
+  /** Raw-SQL reference to this instance's physical table. */
+  tableRef(table: string): RawBuilder<unknown> {
+    return sql.table(this.qualified(this.phys(table)))
   }
-  all(sql: string, params?: unknown[]) {
-    return this.backend.all(sql, params)
+  /** Raw-SQL reference to a public view, or an internal table. */
+  viewRef(table: string): RawBuilder<unknown> {
+    return sql.table(this.qualified(table))
+  }
+  /** Typed, read-only query builder over the public views (what an API would query). */
+  get reader(): Kysely<Database<S>> {
+    return (this._reader ??= (this.dialect === 'postgres' ? this.base.withSchema(this.pgSchema) : this.base).withPlugin(new IndexerPlugin(this.schema, { dialect: this.dialect })) as Kysely<Database<S>>)
+  }
+  /** Same, over this instance's own tables (tests, or before this instance is live). */
+  get own(): Kysely<Database<S>> {
+    const id = this.id
+    const names = new Set(Object.keys(this.schema))
+    let aliases = new Set<string>()
+    const collectAliases = (n: any) => {
+      if (!n || typeof n !== 'object') return
+      if (n.kind === 'AliasNode' && n.node?.kind === 'TableNode') aliases.add(n.alias.name)
+      for (const v of Object.values(n)) if (v && typeof v === 'object') collectAliases(v)
+    }
+    const rename = (n: any): any => {
+      if (!n || typeof n !== 'object') return n
+      if (Array.isArray(n)) return Object.freeze(n.map(rename))
+      // `t.col` where `t` is an alias declared in the query refers to the alias, not a table.
+      if (n.kind === 'ReferenceNode' && aliases.has(n.table?.table?.identifier?.name)) return n
+      if (n.kind === 'TableNode' && names.has(n.table?.identifier?.name)) {
+        return Object.freeze({ ...n, table: Object.freeze({ ...n.table, identifier: Object.freeze({ ...n.table.identifier, name: `${n.table.identifier.name}__${id}` }) }) })
+      }
+      const out: any = {}
+      for (const [k, v] of Object.entries(n)) out[k] = typeof v === 'object' ? rename(v) : v
+      return Object.freeze(out)
+    }
+    return this.reader.withPlugin({
+      transformQuery: (args) => {
+        aliases = new Set()
+        collectAliases(args.node)
+        return rename(args.node)
+      },
+      transformResult: async (args) => args.result,
+    }) as Kysely<Database<S>>
   }
   get liveBuild(): string | undefined {
     return this._liveBuild
@@ -226,56 +330,68 @@ export class Store {
 
   // ---------- meta ----------
   async getMeta(key: string): Promise<string | undefined> {
-    return (await this.backend.all(`SELECT value FROM ${this.n('_meta')} WHERE key = ?`, [key]))[0]?.value
+    return (await this.k.selectFrom('_meta').select('value').where('key', '=', key).executeTakeFirst())?.value
   }
-  /** Buffered in the current unit of work if one is open, else written immediately. */
-  setMeta(key: string, value: string) {
-    if (this.inUnit) {
-      this.metaWrites.set(key, value)
-      return Promise.resolve()
-    }
-    return this.backend.run(`INSERT INTO ${this.n('_meta')} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, [key, value])
+  async setMeta(key: string, value: string) {
+    await this.k.insertInto('_meta').values({ key, value }).onConflict((oc) => oc.column('key').doUpdateSet({ value })).execute()
   }
-  async cursor(): Promise<bigint | undefined> {
-    const v = await this.getMeta(`cursor:${this.id}`)
+  async cursor(chainId: number): Promise<bigint | undefined> {
+    const v = await this.getMeta(`cursor:${this.id}:${chainId}`)
     return v === undefined ? undefined : BigInt(v)
   }
-  setCursor(n: bigint) {
-    return this.setMeta(`cursor:${this.id}`, String(n))
+  /** Buffered in the open unit of work if it belongs to `chainId`, else written now. */
+  private async chainMeta(chainId: number, key: string, value: string) {
+    if (this.unitChain?.chainId === chainId) return void this.metaWrites.set(key, value)
+    await this.fenced((q) => q.insertInto('_meta').values({ key, value }).onConflict((oc) => oc.column('key').doUpdateSet({ value })).execute())
   }
-  setCachedTo(n: bigint) {
-    this.cachedTo = n
-    return this.setMeta(`cached_to:${this.id}`, String(n))
+  /** A standalone write to this instance's state, in a transaction that checks the lease first. */
+  private async fenced(fn: (q: Transaction<Internal>) => Promise<unknown>) {
+    await this.k.transaction().execute(async (q) => {
+      await this.assertLease(q)
+      await fn(q)
+    })
   }
-  private write(op: (q: Queryable) => Promise<void>): Promise<void> {
-    if (this.inUnit) {
-      this.ops.push(op)
-      return Promise.resolve()
-    }
-    return op(this.backend)
+  setCursor(chainId: number, n: bigint) {
+    return this.chainMeta(chainId, `cursor:${this.id}:${chainId}`, String(n))
+  }
+  /** Highest block whose logs (for this instance's filters) are in the shared `_logs` cache. */
+  getCachedTo(chainId: number) {
+    return this.cachedTo.get(chainId)
+  }
+  setCachedTo(chainId: number, n: bigint) {
+    // Inside a unit the in-memory value (the reorg floor) moves only once the unit commits.
+    if (this.unitChain?.chainId === chainId) this.pendingCachedTo = n
+    else this.cachedTo.set(chainId, n)
+    return this.chainMeta(chainId, `cached_to:${this.id}:${chainId}`, String(n))
   }
 
   // ---------- unit of work ----------
-  begin() {
-    if (this.inUnit) throw new Error('unit of work already open')
-    this.inUnit = true
+  /** Open a unit of work for one chain. The caller serialises units (one at a time). */
+  begin(chainId: number, finalized: bigint) {
+    if (this.unitChain) throw new Error('unit of work already open')
+    this.unitChain = { chainId, finalized }
   }
   async commit() {
-    if (!this.inUnit) throw new Error('no unit of work open')
+    const u = this.unitChain
+    if (!u) throw new Error('no unit of work open')
     try {
-      await this.backend.tx(async (q) => {
+      await this.k.transaction().execute(async (q) => {
+        await this.assertLease(q)
         await this.flushRows(q)
-        if (this.undo.length) await this.insertMany(q, '_undo', ['build', 'block', 'tbl', 'pk', 'prev'], ['text', 'int8', 'text', 'text', 'text'], this.undo, '')
-        if (this.logs.length) await this.insertMany(q, '_logs', LOG_COLS, LOG_CASTS, this.logs.map(logValues), 'ON CONFLICT DO NOTHING')
-        if (this.pending.length) await this.insertMany(q, '_pending_logs', ['build', ...LOG_COLS], ['text', ...LOG_CASTS], this.pending.map((l) => [this.id, ...logValues(l)]), 'ON CONFLICT DO NOTHING')
+        if (this.undo.length) await this.bulkInsert(q, '_undo', ['build', 'chain_id', 'block', 'tbl', 'pk', 'prev'], ['text', 'int', 'int', 'text', 'text', 'text'], this.undo, sql``)
+        if (this.logs.length) await this.bulkInsert(q, '_logs', [...LOG_COLS], LOG_KINDS, this.logs.map((l) => logValues(u.chainId, l)), sql`ON CONFLICT DO NOTHING`)
+        if (this.pending.length) await this.bulkInsert(q, '_pending_logs', ['build', ...LOG_COLS], ['text', ...LOG_KINDS], this.pending.map((l) => [this.id, ...logValues(u.chainId, l)]), sql`ON CONFLICT DO NOTHING`)
         for (const op of this.ops) await op(q)
-        if (this.hashWrites.size) await this.insertMany(q, '_blocks', ['build', 'number', 'hash'], ['text', 'int8', 'text'], [...this.hashWrites].map(([n, h]) => [this.id, Number(n), h]), 'ON CONFLICT (build, number) DO UPDATE SET hash = excluded.hash')
-        if (this.metaWrites.size) await this.insertMany(q, '_meta', ['key', 'value'], ['text', 'text'], [...this.metaWrites], 'ON CONFLICT (key) DO UPDATE SET value = excluded.value')
+        if (this.hashWrites.size) {
+          await this.bulkInsert(q, '_blocks', ['build', 'chain_id', 'number', 'hash'], ['text', 'int', 'int', 'text'], [...this.hashWrites].map(([n, h]) => [this.id, u.chainId, Number(n), h]), sql`ON CONFLICT (build, chain_id, number) DO UPDATE SET hash = excluded.hash`)
+        }
+        if (this.metaWrites.size) await this.bulkInsert(q, '_meta', ['key', 'value'], ['text', 'text'], [...this.metaWrites], sql`ON CONFLICT (key) DO UPDATE SET value = excluded.value`)
       })
     } catch (e) {
       this.rollback()
       throw e
     }
+    if (this.pendingCachedTo !== undefined) this.cachedTo.set(u.chainId, this.pendingCachedTo)
     this.resetUnit()
     if (this.cacheRows > this.maxCacheRows) this.evict()
   }
@@ -285,7 +401,7 @@ export class Store {
     this.evict()
   }
   private resetUnit() {
-    this.inUnit = false
+    this.unitChain = undefined
     this.dirty.clear()
     this.undo = []
     this.undoSeen.clear()
@@ -294,6 +410,7 @@ export class Store {
     this.ops = []
     this.metaWrites.clear()
     this.hashWrites.clear()
+    this.pendingCachedTo = undefined
   }
   private evict() {
     this.cache.clear()
@@ -301,62 +418,63 @@ export class Store {
     this.complete.clear()
   }
 
-  private async flushRows(q: Queryable) {
+  private async flushRows(q: Transaction<Internal>) {
+    const qa = q as unknown as Transaction<any>
     for (const [table, rows] of this.dirty) {
-      const cols = Object.keys(this.schema[table]!.columns)
-      const casts = cols.map((c) => PG_CAST[this.schema[table]!.columns[c]!])
+      const cols = Object.keys(this.kinds[table]!)
+      const kinds = cols.map((c) => this.kinds[table]![c]!)
       const pk = this.pkCols[table]!
       const inserts: unknown[][] = []
       const upserts: unknown[][] = []
-      const deletes: Row[] = []
       for (const d of rows.values()) {
-        if (d.kind === 'delete') deletes.push(this.enc(table, d.row!))
-        else {
-          const enc = this.enc(table, d.row!)
-          ;(d.kind === 'insert' ? inserts : upserts).push(cols.map((c) => enc[c] ?? null))
-        }
+        const enc = this.enc(table, d.row)
+        if (d.kind === 'delete') {
+          let del = qa.deleteFrom(sql.table(this.qualified(this.phys(table))) as any)
+          for (const c of pk) del = del.where(sql.ref(c), '=', enc[c])
+          await del.execute()
+        } else (d.kind === 'insert' ? inserts : upserts).push(cols.map((c) => enc[c] ?? null))
       }
-      const set = cols.filter((c) => !pk.includes(c)).map((c) => `"${c}" = excluded."${c}"`)
-      const onConflict = `ON CONFLICT (${pk.map((c) => `"${c}"`).join(', ')}) DO ${set.length ? `UPDATE SET ${set.join(', ')}` : 'NOTHING'}`
-      for (const d of deletes) await q.run(`DELETE FROM ${this.table(table)} WHERE ${pk.map((c) => `"${c}" = ?`).join(' AND ')}`, pk.map((c) => d[c]))
+      const set = cols.filter((c) => !pk.includes(c))
+      const onConflict = sql.raw(`ON CONFLICT (${pk.map((c) => `"${c}"`).join(', ')}) DO ${set.length ? `UPDATE SET ${set.map((c) => `"${c}" = excluded."${c}"`).join(', ')}` : 'NOTHING'}`)
       // Plain INSERT: the primary key enforces insert() semantics without a read per row.
-      if (inserts.length) await this.insertMany(q, this.phys(table), cols, casts, inserts, '').catch((e) => { throw conflictError(table, e) })
-      if (upserts.length) await this.insertMany(q, this.phys(table), cols, casts, upserts, onConflict)
+      if (inserts.length) await this.bulkInsert(q, this.phys(table), cols, kinds, inserts, sql``).catch((e) => { throw conflictError(table, e) })
+      if (upserts.length) await this.bulkInsert(q, this.phys(table), cols, kinds, upserts, onConflict)
     }
   }
 
-  private async insertMany(q: Queryable, table: string, cols: string[], casts: string[], rows: unknown[][], suffix: string) {
+  /** Multi-row insert. On Postgres: one array parameter per column via unnest (constant SQL, prepared once). */
+  private async bulkInsert(q: Exec, table: string, cols: string[], kinds: ColumnKind[], rows: unknown[][], suffix: RawBuilder<unknown>) {
     if (rows.length === 0) return
-    const colList = cols.map((c) => `"${c}"`).join(', ')
-    if (this.backend.dialect === 'postgres') {
-      // One array parameter per column: constant SQL text (prepared once), ~2-3x faster than multi-row VALUES.
-      const arr = casts.map((c, i) => `?::${c.split('::')[0]}[]`)
-      const sel = casts.map((c, i) => (c.includes('::') ? `c${i}::${c.split('::')[1]}` : `c${i}`))
-      const sql = `INSERT INTO ${this.n(table)} (${colList}) SELECT ${sel.join(', ')} FROM unnest(${arr.join(', ')}) AS u(${cols.map((_, i) => `c${i}`).join(', ')}) ${suffix}`
+    const ref = sql.table(this.qualified(table))
+    const colList = sql.join(cols.map((c) => sql.ref(c)))
+    if (this.dialect === 'postgres') {
+      const sel = sql.join(kinds.map((k, i) => sql.raw(`c${i}${PG_ARRAY[k][1]}`)))
+      const aliases = sql.join(cols.map((_, i) => sql.ref(`c${i}`)))
       for (let i = 0; i < rows.length; i += 50_000) {
         const chunk = rows.slice(i, i + 50_000)
-        await q.run(sql, cols.map((_, j) => chunk.map((r) => r[j] ?? null)))
+        const arrays = sql.join(cols.map((_, j) => sql`${sql.val(chunk.map((r) => r[j] ?? null))}::${sql.raw(PG_ARRAY[kinds[j]!][0])}`))
+        await sql`INSERT INTO ${ref} (${colList}) SELECT ${sel} FROM unnest(${arrays}) AS u(${aliases}) ${suffix}`.execute(q)
       }
       return
     }
-    const tuple = `(${cols.map(() => '?').join(', ')})`
     const per = Math.max(1, Math.floor(30_000 / cols.length))
     for (let i = 0; i < rows.length; i += per) {
       const chunk = rows.slice(i, i + per)
-      await q.run(`INSERT INTO ${this.n(table)} (${colList}) VALUES ${chunk.map(() => tuple).join(', ')} ${suffix}`, chunk.flat())
+      const values = sql.join(chunk.map((r) => sql`(${sql.join(r.map((v) => sql.val(v)))})`))
+      await sql`INSERT INTO ${ref} (${colList}) VALUES ${values} ${suffix}`.execute(q)
     }
   }
 
   // ---------- encoding ----------
-  private enc(table: string, row: Row): Row {
-    const def = this.schema[table]!
-    const pg = this.backend.dialect === 'postgres'
-    const out: Row = {}
+  private enc(table: string, row: AnyRow): AnyRow {
+    const kinds = this.kinds[table]!
+    const pg = this.dialect === 'postgres'
+    const out: AnyRow = {}
     for (const [c, v] of Object.entries(row)) {
-      const t = def.columns[c]
+      const t = kinds[c]
       if (!t) throw new Error(`unknown column ${table}.${c}`)
       out[c] = v === null || v === undefined ? null
-        : t === 'bigint' ? (pg ? BigInt(v).toString() : encBig(BigInt(v)))
+        : t === 'bigint' ? (pg ? BigInt(v as any).toString() : encodeSqliteBigint(BigInt(v as any)))
         : t === 'bool' ? (pg ? !!v : v ? 1 : 0)
         : t === 'json' ? JSON.stringify(v, jsonReplacer)
         : t === 'hex' ? String(v).toLowerCase()
@@ -365,33 +483,26 @@ export class Store {
     }
     return out
   }
-  /** Decode a row as read from the database. */
-  decode(table: string, row: Row | null | undefined): Row | undefined {
+  /** Decode a row read from this instance's tables. */
+  decode<T extends keyof S & string>(table: T, row: AnyRow | undefined | null): Row<S[T]> | undefined {
     if (!row) return undefined
-    const def = this.schema[table]
-    if (!def) throw new Error(`unknown table ${table}`)
-    const out: Row = {}
-    for (const [c, v] of Object.entries(row)) {
-      const t = def.columns[c]
-      out[c] = v === null ? null
-        : t === 'bigint' ? (this.backend.dialect === 'postgres' ? BigInt(v) : decBig(v))
-        : t === 'bool' ? !!v
-        : t === 'json' ? (typeof v === 'string' ? JSON.parse(v) : v)
-        : t === 'int' ? Number(v)
-        : v
-    }
-    return out
+    const kinds = this.kinds[table]
+    if (!kinds) throw new Error(`unknown table ${table}`)
+    const out: AnyRow = {}
+    for (const [c, v] of Object.entries(row)) out[c] = kinds[c] ? decodeValue(kinds[c]!, v, this.dialect) : v
+    return out as Row<S[T]>
   }
   /** Normalise a handler-supplied row to what reading it back would return. */
-  private norm(table: string, row: Row): Row {
-    const def = this.schema[table]
-    if (!def) throw new Error(`unknown table ${table}`)
-    const out: Row = {}
+  private norm(table: string, row: AnyRow): AnyRow {
+    const kinds = this.kinds[table]
+    if (!kinds) throw new Error(`unknown table ${table}`)
+    const out: AnyRow = {}
     for (const [c, v] of Object.entries(row)) {
-      const t = def.columns[c]
+      const t = kinds[c]
       if (!t) throw new Error(`unknown column ${table}.${c}`)
-      out[c] = v === null || v === undefined ? null
-        : t === 'bigint' ? BigInt(v)
+      if (v === undefined) continue
+      out[c] = v === null ? null
+        : t === 'bigint' ? BigInt(v as any)
         : t === 'bool' ? !!v
         : t === 'json' ? JSON.parse(JSON.stringify(v, jsonReplacer))
         : t === 'hex' ? String(v).toLowerCase()
@@ -400,10 +511,16 @@ export class Store {
     }
     return out
   }
-  private keyOf(table: string, row: Row): { key: string; pk: Row } {
-    if (!this.pkCols[table]) throw new Error(`unknown table ${table}`)
-    const pk: Row = {}
-    for (const c of this.pkCols[table]!) {
+  private full(table: string, row: AnyRow): AnyRow {
+    const out: AnyRow = {}
+    for (const c of Object.keys(this.kinds[table]!)) out[c] = row[c] ?? null
+    return out
+  }
+  private keyOf(table: string, row: AnyRow): { key: string; pk: AnyRow } {
+    const cols = this.pkCols[table]
+    if (!cols) throw new Error(`unknown table ${table}`)
+    const pk: AnyRow = {}
+    for (const c of cols) {
       if (row[c] === undefined || row[c] === null) throw new Error(`missing primary key ${table}.${c}`)
       pk[c] = row[c]
     }
@@ -412,34 +529,35 @@ export class Store {
   }
 
   // ---------- row cache ----------
-  private cached(table: string, key: string): Row | null | undefined {
+  private cached(table: string, key: string): AnyRow | null | undefined {
     const t = this.cache.get(table)
     if (t?.has(key)) return t.get(key)!
     return this.complete.has(table) ? null : undefined
   }
-  private setCached(table: string, key: string, row: Row | null) {
+  private setCached(table: string, key: string, row: AnyRow | null) {
     let t = this.cache.get(table)
     if (!t) this.cache.set(table, (t = new Map()))
     if (!t.has(key)) this.cacheRows++
     t.set(key, row)
   }
-  private async load(table: string, key: string, pk: Row): Promise<Row | null> {
+  private async load(table: string, key: string, pk: AnyRow): Promise<AnyRow | null> {
     const hit = this.cached(table, key)
     if (hit !== undefined) return hit
     const enc = this.enc(table, pk)
-    const cols = Object.keys(enc)
-    const r = (await this.backend.all(`SELECT * FROM ${this.table(table)} WHERE ${cols.map((c) => `"${c}" = ?`).join(' AND ')}`, cols.map((c) => enc[c])))[0]
-    const row = r ? this.decode(table, r)! : null
+    const where = sql.join(Object.entries(enc).map(([c, v]) => sql`${sql.ref(c)} = ${v}`), sql` AND `)
+    const r = (await sql<AnyRow>`SELECT * FROM ${this.tableRef(table)} WHERE ${where}`.execute(this.base)).rows[0]
+    const row = r ? (this.decode(table, r) as AnyRow) : null
     this.setCached(table, key, row)
     return row
   }
-  private put(table: string, key: string, pk: Row, prev: Row | null, next: Row | null, kind: Dirty['kind']) {
-    if (!this.inUnit) throw new Error('writes are only allowed inside handlers and setup')
-    if (this.currentBlock > this.finalized) {
-      const u = `${table}|${key}|${this.currentBlock}`
-      if (!this.undoSeen.has(u)) {
-        this.undoSeen.add(u)
-        this.undo.push([this.id, Number(this.currentBlock), table, JSON.stringify(pk, jsonReplacer), prev ? JSON.stringify(prev, jsonReplacer) : null])
+  private put(table: string, key: string, pk: AnyRow, prev: AnyRow | null, next: AnyRow | null, kind: Dirty['kind']) {
+    const u = this.unitChain
+    if (!u) throw new Error('writes are only allowed inside handlers and setup')
+    if (this.currentBlock > u.finalized) {
+      const k = `${table}|${key}|${this.currentBlock}`
+      if (!this.undoSeen.has(k)) {
+        this.undoSeen.add(k)
+        this.undo.push([this.id, u.chainId, Number(this.currentBlock), table, JSON.stringify(pk, jsonReplacer), prev ? JSON.stringify(prev, jsonReplacer) : null])
       }
     }
     this.setCached(table, key, next)
@@ -449,183 +567,197 @@ export class Store {
     d.set(key, { kind: kind === 'delete' ? 'delete' : was === 'insert' ? 'insert' : kind, row: next ?? pk })
   }
 
-  // ---------- handler-facing API (logical table names) ----------
-  async find(table: string, key: Row): Promise<Row | undefined> {
-    const k = this.keyOf(table, key)
+  // ---------- handler-facing API ----------
+  async find<T extends keyof S & string>(table: T, key: Key<S[T]>): Promise<Row<S[T]> | undefined> {
+    const k = this.keyOf(table, key as AnyRow)
     const row = await this.load(table, k.key, k.pk)
-    return row ? { ...row } : undefined
+    return row ? (structuredClone(row) as Row<S[T]>) : undefined
   }
   /** Insert a new row. Throws if the primary key exists (checked at flush when not cached). */
-  async insert(table: string, row: Row): Promise<void> {
-    const k = this.keyOf(table, row)
+  async insert<T extends keyof S & string>(table: T, row: Insert<S[T]>): Promise<void> {
+    const k = this.keyOf(table, row as AnyRow)
     const hit = this.cached(table, k.key)
     if (hit) throw conflictError(table, new Error(JSON.stringify(k.pk, jsonReplacer)))
-    const next = this.norm(table, row)
+    const next = this.full(table, this.norm(table, row as AnyRow))
     // Not cached: assume absent; the plain INSERT at flush fails the chunk if it isn't.
     this.put(table, k.key, k.pk, null, next, hit === null ? 'upsert' : 'insert')
   }
-  /** Insert, or merge `update` (object or fn of existing row) into the existing row. */
-  async upsert(table: string, row: Row, update?: Row | ((existing: Row) => Row)): Promise<void> {
-    const k = this.keyOf(table, row)
+  /** Insert, or merge `update` (object or fn of the existing row) into the existing row. */
+  async upsert<T extends keyof S & string>(table: T, row: Insert<S[T]>, update?: Patch<S[T]> | ((existing: Row<S[T]>) => Patch<S[T]>)): Promise<void> {
+    const k = this.keyOf(table, row as AnyRow)
     const prev = await this.load(table, k.key, k.pk)
-    const next = prev ? { ...prev, ...this.norm(table, typeof update === 'function' ? update({ ...prev }) : (update ?? row)) } : this.norm(table, row)
+    let next: AnyRow
+    if (prev) {
+      const patch = typeof update === 'function' ? update(structuredClone(prev) as Row<S[T]>) : (update ?? row)
+      next = { ...prev, ...this.norm(table, patch as AnyRow), ...k.pk }
+    } else next = this.full(table, this.norm(table, row as AnyRow))
     this.put(table, k.key, k.pk, prev, next, 'upsert')
   }
   /** Update an existing row. Returns false (and does nothing) if it doesn't exist. */
-  async update(table: string, key: Row, patch: Row | ((existing: Row) => Row)): Promise<boolean> {
-    const k = this.keyOf(table, key)
+  async update<T extends keyof S & string>(table: T, key: Key<S[T]>, patch: Patch<S[T]> | ((existing: Row<S[T]>) => Patch<S[T]>)): Promise<boolean> {
+    const k = this.keyOf(table, key as AnyRow)
     const prev = await this.load(table, k.key, k.pk)
     if (!prev) return false
-    const next = { ...prev, ...this.norm(table, typeof patch === 'function' ? patch({ ...prev }) : patch) }
-    this.put(table, k.key, k.pk, prev, next, 'upsert')
+    const p = typeof patch === 'function' ? patch(structuredClone(prev) as Row<S[T]>) : patch
+    this.put(table, k.key, k.pk, prev, { ...prev, ...this.norm(table, p as AnyRow), ...k.pk }, 'upsert')
     return true
   }
-  async delete(table: string, key: Row): Promise<void> {
-    const k = this.keyOf(table, key)
+  /** Delete a row. Returns false if it didn't exist. */
+  async delete<T extends keyof S & string>(table: T, key: Key<S[T]>): Promise<boolean> {
+    const k = this.keyOf(table, key as AnyRow)
     const prev = await this.load(table, k.key, k.pk)
-    if (!prev) return
+    if (!prev) return false
     this.put(table, k.key, k.pk, prev, null, 'delete')
+    return true
   }
 
   // ---------- reorg support ----------
   /**
-   * Revert this instance's writes in blocks > `block` (newest first), drop its
-   * unfinalized data past `block`, and set its cursor to `block`. Shared caches
-   * only hold finalized data, so they are untouched.
+   * Revert this instance's writes for `chainId` in blocks > `block` (newest first),
+   * drop its unfinalized data for that chain past `block`, and set its cursor to
+   * `block`. Shared caches only hold finalized data, so they are untouched.
    */
-  async revertTo(block: bigint): Promise<number> {
+  async revertTo(chainId: number, block: bigint): Promise<number> {
     const n = Number(block)
     let count = 0
-    await this.backend.tx(async (q) => {
-      const rows = await q.all(`SELECT tbl, pk, prev FROM ${this.n('_undo')} WHERE build = ? AND block > ? ORDER BY seq DESC`, [this.id, n])
+    await this.k.transaction().execute(async (q) => {
+      await this.assertLease(q)
+      const rows = await q.selectFrom('_undo').select(['tbl', 'pk', 'prev']).where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '>', n).orderBy('seq', 'desc').execute()
       count = rows.length
       for (const r of rows) {
-        const table = r.tbl as string
+        const table = r.tbl
         if (!this.schema[table]) continue
         const pk = this.enc(table, JSON.parse(r.pk))
-        const pkc = Object.keys(pk)
-        if (r.prev === null) await q.run(`DELETE FROM ${this.table(table)} WHERE ${pkc.map((c) => `"${c}" = ?`).join(' AND ')}`, pkc.map((c) => pk[c]))
-        else {
-          const cols = Object.keys(this.schema[table]!.columns)
+        const where = sql.join(Object.entries(pk).map(([c, v]) => sql`${sql.ref(c)} = ${v}`), sql` AND `)
+        await sql`DELETE FROM ${this.tableRef(table)} WHERE ${where}`.execute(q)
+        if (r.prev !== null) {
+          const cols = Object.keys(this.kinds[table]!)
           const enc = this.enc(table, JSON.parse(r.prev))
-          const set = cols.filter((c) => !pkc.includes(c)).map((c) => `"${c}" = excluded."${c}"`)
-          const pg = this.backend.dialect === 'postgres'
-          const ph = cols.map((c) => (pg ? `?::${PG_CAST[this.schema[table]!.columns[c]!]}` : '?'))
-          await q.run(
-            `INSERT INTO ${this.table(table)} (${cols.map((c) => `"${c}"`).join(', ')}) VALUES (${ph.join(', ')}) ON CONFLICT (${pkc.map((c) => `"${c}"`).join(', ')}) DO ${set.length ? `UPDATE SET ${set.join(', ')}` : 'NOTHING'}`,
-            cols.map((c) => enc[c] ?? null),
-          )
+          await this.bulkInsert(q, this.phys(table), cols, cols.map((c) => this.kinds[table]![c]!), [cols.map((c) => enc[c] ?? null)], sql``)
         }
       }
-      for (const [t, col] of [['_undo', 'block'], ['_pending_logs', 'block'], ['_blocks', 'number'], ['_children', 'block']] as const) {
-        await q.run(`DELETE FROM ${this.n(t)} WHERE build = ? AND ${col} > ?`, [this.id, n])
-      }
-      await q.run(`INSERT INTO ${this.n('_meta')} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, [`cursor:${this.id}`, String(block)])
+      await q.deleteFrom('_undo').where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '>', n).execute()
+      await q.deleteFrom('_pending_logs').where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '>', n).execute()
+      await q.deleteFrom('_blocks').where('build', '=', this.id).where('chain_id', '=', chainId).where('number', '>', n).execute()
+      await q.deleteFrom('_children').where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '>', n).execute()
+      const key = `cursor:${this.id}:${chainId}`
+      await q.insertInto('_meta').values({ key, value: String(block) }).onConflict((oc) => oc.column('key').doUpdateSet({ value: String(block) })).execute()
     })
     this.evict()
     return count
   }
-  async pruneFinalized(finalized: bigint) {
-    await this.backend.run(`DELETE FROM ${this.n('_undo')} WHERE build = ? AND block <= ?`, [this.id, Number(finalized)])
+  async pruneFinalized(chainId: number, finalized: bigint) {
+    const f = Number(finalized)
+    await this.k.deleteFrom('_undo').where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '<=', f).execute()
     // Keep the finalized block's own hash as an anchor for parent checks.
-    await this.backend.run(`DELETE FROM ${this.n('_blocks')} WHERE build = ? AND number < ?`, [this.id, Number(finalized)])
+    await this.k.deleteFrom('_blocks').where('build', '=', this.id).where('chain_id', '=', chainId).where('number', '<', f).execute()
   }
-  putBlockHash(n: bigint, hash: string) {
-    if (this.inUnit) {
-      this.hashWrites.set(n, hash)
-      return Promise.resolve()
-    }
-    return this.backend.run(`INSERT INTO ${this.n('_blocks')} (build, number, hash) VALUES (?, ?, ?) ON CONFLICT (build, number) DO UPDATE SET hash = excluded.hash`, [this.id, Number(n), hash])
+  async putBlockHash(chainId: number, n: bigint, hash: string) {
+    if (this.unitChain?.chainId === chainId) return void this.hashWrites.set(n, hash)
+    await this.fenced((q) => q.insertInto('_blocks').values({ build: this.id, chain_id: chainId, number: Number(n), hash }).onConflict((oc) => oc.columns(['build', 'chain_id', 'number']).doUpdateSet({ hash })).execute())
   }
-  async getBlockHash(n: bigint): Promise<string | undefined> {
-    return (await this.backend.all(`SELECT hash FROM ${this.n('_blocks')} WHERE build = ? AND number = ?`, [this.id, Number(n)]))[0]?.hash
+  async getBlockHash(chainId: number, n: bigint): Promise<string | undefined> {
+    return (await this.k.selectFrom('_blocks').select('hash').where('build', '=', this.id).where('chain_id', '=', chainId).where('number', '=', Number(n)).executeTakeFirst())?.hash
   }
   /** Stored checkpoints at or below `n`, newest first. */
-  async checkpointsBelow(n: bigint, limit: number): Promise<{ number: bigint; hash: string }[]> {
-    const rows = await this.backend.all(`SELECT number, hash FROM ${this.n('_blocks')} WHERE build = ? AND number <= ? ORDER BY number DESC LIMIT ?`, [this.id, Number(n), limit])
+  async checkpointsBelow(chainId: number, n: bigint, limit: number): Promise<{ number: bigint; hash: string }[]> {
+    const rows = await this.k.selectFrom('_blocks').select(['number', 'hash']).where('build', '=', this.id).where('chain_id', '=', chainId).where('number', '<=', Number(n)).orderBy('number', 'desc').limit(limit).execute()
     return rows.map((r) => ({ number: BigInt(r.number), hash: r.hash }))
   }
 
   // ---------- raw-log cache ----------
   /** Finalized logs go to the shared cache; unfinalized ones to this instance's pending table. */
   putLog(l: LogRow) {
-    if (!this.inUnit) throw new Error('putLog outside a unit of work')
-    ;(l.block <= this.finalized ? this.logs : this.pending).push(l)
+    const u = this.unitChain
+    if (!u) throw new Error('putLog outside a unit of work')
+    ;(l.block <= u.finalized ? this.logs : this.pending).push(l)
   }
   /** Write finalized logs straight to the shared cache (gap filling). */
-  async cacheLogs(logs: LogRow[]) {
+  async cacheLogs(chainId: number, logs: LogRow[]) {
     if (logs.length === 0) return
-    await this.backend.tx((q) => this.insertMany(q, '_logs', LOG_COLS, LOG_CASTS, logs.map(logValues), 'ON CONFLICT DO NOTHING'))
+    await this.k.transaction().execute((q) => this.bulkInsert(q, '_logs', [...LOG_COLS], LOG_KINDS, logs.map((l) => logValues(chainId, l)), sql`ON CONFLICT DO NOTHING`))
   }
   /**
-   * Move this instance's pending logs up to `upTo` (now finalized) into the
-   * shared cache and extend coverage over (cachedTo, upTo].
+   * Move this instance's pending logs for `chainId` up to `upTo` (now finalized) into
+   * the shared cache and extend coverage over (cachedTo, upTo].
    */
-  async promote(upTo: bigint, filters: CoverageFilter[]) {
-    const from = this.cachedTo
+  async promote(chainId: number, upTo: bigint, filters: CoverageFilter[], anchorHash?: string) {
+    const from = this.cachedTo.get(chainId)
     if (from !== undefined && upTo <= from) return
-    const cols = LOG_COLS.map((c) => `"${c}"`).join(', ')
-    await this.backend.tx(async (q) => {
-      await q.run(`INSERT INTO ${this.n('_logs')} (${cols}) SELECT ${cols} FROM ${this.n('_pending_logs')} WHERE build = ? AND block <= ? ON CONFLICT DO NOTHING`, [this.id, Number(upTo)])
-      await q.run(`DELETE FROM ${this.n('_pending_logs')} WHERE build = ? AND block <= ?`, [this.id, Number(upTo)])
-      if (from !== undefined) await this.coverOp(q, filters, from + 1n, upTo)
-      await q.run(`INSERT INTO ${this.n('_meta')} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, [`cached_to:${this.id}`, String(upTo)])
+    const cols = sql.join(LOG_COLS.map((c) => sql.ref(c)))
+    await this.k.transaction().execute(async (q) => {
+      await this.assertLease(q)
+      await sql`INSERT INTO ${this.viewRef('_logs')} (${cols}) SELECT ${cols} FROM ${this.viewRef('_pending_logs')} WHERE build = ${this.id} AND chain_id = ${chainId} AND block <= ${Number(upTo)} ON CONFLICT DO NOTHING`.execute(q)
+      await q.deleteFrom('_pending_logs').where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '<=', Number(upTo)).execute()
+      if (from !== undefined) await this.coverOp(q, chainId, filters, from + 1n, upTo)
+      // Anchor a canonical checkpoint at the boundary, then prune what can no longer be reorged.
+      if (anchorHash) await q.insertInto('_blocks').values({ build: this.id, chain_id: chainId, number: Number(upTo), hash: anchorHash }).onConflict((oc) => oc.columns(['build', 'chain_id', 'number']).doUpdateSet({ hash: anchorHash })).execute()
+      await q.deleteFrom('_undo').where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '<=', Number(upTo)).execute()
+      await q.deleteFrom('_blocks').where('build', '=', this.id).where('chain_id', '=', chainId).where('number', '<', Number(upTo)).execute()
+      const key = `cached_to:${this.id}:${chainId}`
+      await q.insertInto('_meta').values({ key, value: String(upTo) }).onConflict((oc) => oc.column('key').doUpdateSet({ value: String(upTo) })).execute()
     })
-    this.cachedTo = upTo
+    this.cachedTo.set(chainId, upTo)
   }
-  private rowsToLogs(rows: Row[]) {
-    return rows.map((r) => ({ block: BigInt(r.block), logIndex: Number(r.log_index), blockHash: r.block_hash, ts: BigInt(r.ts), txHash: r.tx_hash, address: r.address, topics: JSON.parse(r.topics), data: r.data }) as LogRow)
+  private toLogs(rows: any[]): LogRow[] {
+    return rows.map((r) => ({ block: BigInt(r.block), logIndex: Number(r.log_index), blockHash: r.block_hash, ts: BigInt(r.ts), txHash: r.tx_hash, address: r.address, topics: JSON.parse(r.topics), data: r.data }))
   }
-  async logsBetween(after: bigint, upTo: bigint): Promise<LogRow[]> {
-    return this.rowsToLogs(await this.backend.all(`SELECT * FROM ${this.n('_logs')} WHERE block > ? AND block <= ? ORDER BY block, log_index`, [Number(after), Number(upTo)]))
+  async logsBetween(chainId: number, after: bigint, upTo: bigint): Promise<LogRow[]> {
+    return this.toLogs(await this.k.selectFrom('_logs').selectAll().where('chain_id', '=', chainId).where('block', '>', Number(after)).where('block', '<=', Number(upTo)).orderBy('block').orderBy('log_index').execute())
   }
-  /** This instance's unfinalized logs up to `upTo`. */
-  async pendingLogs(upTo: bigint): Promise<LogRow[]> {
-    return this.rowsToLogs(await this.backend.all(`SELECT * FROM ${this.n('_pending_logs')} WHERE build = ? AND block <= ? ORDER BY block, log_index`, [this.id, Number(upTo)]))
+  /** This instance's unfinalized logs for a chain up to `upTo`. */
+  async pendingLogs(chainId: number, upTo: bigint): Promise<LogRow[]> {
+    return this.toLogs(await this.k.selectFrom('_pending_logs').selectAll().where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '<=', Number(upTo)).orderBy('block').orderBy('log_index').execute())
   }
-  async logsByAddress(address: string, from: bigint, to: bigint): Promise<LogRow[]> {
-    return this.rowsToLogs(await this.backend.all(`SELECT * FROM ${this.n('_logs')} WHERE address = ? AND block >= ? AND block <= ? ORDER BY block, log_index`, [address, Number(from), Number(to)]))
+  async logsByAddress(chainId: number, address: string, from: bigint, to: bigint): Promise<LogRow[]> {
+    return this.toLogs(await this.k.selectFrom('_logs').selectAll().where('chain_id', '=', chainId).where('address', '=', address).where('block', '>=', Number(from)).where('block', '<=', Number(to)).orderBy('block').orderBy('log_index').execute())
   }
   /** Block of the `offset`-th cached log in (after, upTo], for chunking replays. */
-  async nthLogBlock(after: bigint, upTo: bigint, offset: number): Promise<bigint | undefined> {
-    const r = (await this.backend.all(`SELECT block FROM ${this.n('_logs')} WHERE block > ? AND block <= ? ORDER BY block, log_index LIMIT 1 OFFSET ?`, [Number(after), Number(upTo), offset]))[0]
+  async nthLogBlock(chainId: number, after: bigint, upTo: bigint, offset: number): Promise<bigint | undefined> {
+    const r = await this.k.selectFrom('_logs').select('block').where('chain_id', '=', chainId).where('block', '>', Number(after)).where('block', '<=', Number(upTo)).orderBy('block').orderBy('log_index').limit(1).offset(offset).executeTakeFirst()
     return r ? BigInt(r.block) : undefined
   }
 
   // ---------- rpc cache & children ----------
   async rpcCacheGet(key: string): Promise<string | undefined> {
-    return (await this.backend.all(`SELECT result FROM ${this.n('_rpc_cache')} WHERE key = ?`, [key]))[0]?.result
+    return (await this.k.selectFrom('_rpc_cache').select('result').where('key', '=', key).executeTakeFirst())?.result
   }
   async rpcCachePut(key: string, result: string) {
-    await this.backend.run(`INSERT INTO ${this.n('_rpc_cache')} (key, result) VALUES (?, ?) ON CONFLICT DO NOTHING`, [key, result])
+    await this.k.insertInto('_rpc_cache').values({ key, result }).onConflict((oc) => oc.doNothing()).execute()
   }
-  async putChild(address: string, contract: string, block: bigint) {
-    await this.backend.run(`INSERT INTO ${this.n('_children')} (build, address, contract, block) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`, [this.id, address.toLowerCase(), contract, Number(block)])
+  /** Buffered in the open unit of work if it belongs to `chainId` (so a failed chunk leaves no stray children). */
+  async putChild(chainId: number, address: string, contract: string, block: bigint) {
+    if (this.unitChain?.chainId === chainId) return void this.ops.push((q) => this.putChildNow(q, chainId, address, contract, block))
+    await this.fenced((q) => this.putChildNow(q, chainId, address, contract, block))
   }
-  async children(): Promise<{ address: string; contract: string; block: bigint }[]> {
-    return (await this.backend.all(`SELECT address, contract, block FROM ${this.n('_children')} WHERE build = ?`, [this.id])).map((r) => ({ address: r.address, contract: r.contract, block: BigInt(r.block) }))
+  private async putChildNow(q: Exec, chainId: number, address: string, contract: string, block: bigint) {
+    await q.insertInto('_children').values({ build: this.id, chain_id: chainId, address: address.toLowerCase(), contract, block: Number(block) }).onConflict((oc) => oc.doNothing()).execute()
+  }
+  async children(chainId: number): Promise<{ address: string; contract: string; block: bigint }[]> {
+    return (await this.k.selectFrom('_children').select(['address', 'contract', 'block']).where('build', '=', this.id).where('chain_id', '=', chainId).execute()).map((r) => ({ address: r.address, contract: r.contract, block: BigInt(r.block) }))
   }
 
   // ---------- log-cache coverage ----------
-  async getCoverage(filter: string): Promise<{ from: bigint; to: bigint } | undefined> {
-    const r = (await this.backend.all(`SELECT "from", "to" FROM ${this.n('_coverage')} WHERE filter = ?`, [filter]))[0]
+  async getCoverage(chainId: number, filter: string): Promise<{ from: bigint; to: bigint } | undefined> {
+    const r = await this.k.selectFrom('_coverage').select(['from', 'to']).where('chain_id', '=', chainId).where('filter', '=', filter).executeTakeFirst()
     return r ? { from: BigInt(r.from), to: BigInt(r.to) } : undefined
   }
-  /** Highest block the log cache is complete to for any filter. */
-  async maxCoverage(): Promise<bigint | undefined> {
-    const r = (await this.backend.all(`SELECT max("to") AS m FROM ${this.n('_coverage')}`))[0]
+  /** Highest block the chain's log cache is complete to for any filter. */
+  async maxCoverage(chainId: number): Promise<bigint | undefined> {
+    const r = await this.k.selectFrom('_coverage').select((eb) => eb.fn.max('to').as('m')).where('chain_id', '=', chainId).executeTakeFirst()
     return r?.m === null || r?.m === undefined ? undefined : BigInt(r.m)
   }
   /** Record (in the current unit, or now) that the log cache is complete for `filters` over [from, to]. */
-  extendCoverage(filters: CoverageFilter[], from: bigint, to: bigint) {
-    return this.write((q) => this.coverOp(q, filters, from, to))
+  async extendCoverage(chainId: number, filters: CoverageFilter[], from: bigint, to: bigint) {
+    if (this.unitChain?.chainId === chainId) return void this.ops.push((q) => this.coverOp(q, chainId, filters, from, to))
+    await this.k.transaction().execute((q) => this.coverOp(q, chainId, filters, from, to))
   }
   /**
    * Merge [from, to] (clamped to each filter's span) into the coverage table: union with an
    * overlapping/adjacent span; a disjoint span is replaced only by a longer one. One read
    * (row-locked on Postgres) and one write for all filters.
    */
-  private async coverOp(q: Queryable, filters: CoverageFilter[], from: bigint, to: bigint) {
+  private async coverOp(q: Transaction<Internal>, chainId: number, filters: CoverageFilter[], from: bigint, to: bigint) {
     const spans = new Map<string, [bigint, bigint]>()
     for (const f of filters) {
       if (f.from > to || f.to < from) continue
@@ -633,28 +765,25 @@ export class Store {
     }
     if (spans.size === 0) return
     const keys = [...spans.keys()]
-    const lock = this.backend.dialect === 'postgres' ? ' FOR UPDATE' : ''
     const existing = new Map<string, [bigint, bigint]>()
     for (let i = 0; i < keys.length; i += 500) {
-      const part = keys.slice(i, i + 500)
-      for (const r of await q.all(`SELECT filter, "from", "to" FROM ${this.n('_coverage')} WHERE filter IN (${part.map(() => '?').join(', ')})${lock}`, part)) existing.set(r.filter, [BigInt(r.from), BigInt(r.to)])
+      let sel = q.selectFrom('_coverage').select(['filter', 'from', 'to']).where('chain_id', '=', chainId).where('filter', 'in', keys.slice(i, i + 500))
+      if (this.dialect === 'postgres') sel = sel.forUpdate()
+      for (const r of await sel.execute()) existing.set(r.filter, [BigInt(r.from), BigInt(r.to)])
     }
     const writes: unknown[][] = []
-    for (const [key, [from, to]] of spans) {
-      let lo = from, hi = to
+    for (const [key, [lo0, hi0]] of spans) {
+      let lo = lo0, hi = hi0
       const e = existing.get(key)
       if (e) {
         const [cf, ct] = e
-        if (ct >= from - 1n && cf <= to + 1n) { if (cf < lo) lo = cf; if (ct > hi) hi = ct }
-        else if (ct - cf >= to - from) continue
+        if (ct >= lo0 - 1n && cf <= hi0 + 1n) { if (cf < lo) lo = cf; if (ct > hi) hi = ct }
+        else if (ct - cf >= hi0 - lo0) continue
         if (lo === cf && hi === ct) continue
       }
-      writes.push([key, Number(lo), Number(hi)])
+      writes.push([chainId, key, Number(lo), Number(hi)])
     }
-    await this.insertMany(q, '_coverage', ['filter', 'from', 'to'], ['text', 'int8', 'int8'], writes, 'ON CONFLICT (filter) DO UPDATE SET "from" = excluded."from", "to" = excluded."to"')
-  }
-  async mergeCoverageNow(filters: CoverageFilter[], from: bigint, to: bigint) {
-    await this.backend.tx((q) => this.coverOp(q, filters, from, to))
+    await this.bulkInsert(q, '_coverage', ['chain_id', 'filter', 'from', 'to'], ['int', 'text', 'int', 'int'], writes, sql`ON CONFLICT (chain_id, filter) DO UPDATE SET "from" = excluded."from", "to" = excluded."to"`)
   }
 
   // ---------- builds & views ----------
@@ -664,43 +793,48 @@ export class Store {
    */
   async publish(): Promise<boolean> {
     let ok = false
-    await this.backend.tx(async (q) => {
-      const meta = async (k: string) => (await q.all(`SELECT value FROM ${this.n('_meta')} WHERE key = ?`, [k]))[0]?.value as string | undefined
+    await this.k.transaction().execute(async (q) => {
+      if (this.dialect === 'postgres') {
+        // Don't queue behind long-running readers holding view locks; retried later.
+        await sql`SET LOCAL lock_timeout = '5s'`.execute(q)
+        // Advisory lock before the lease row lock: the same order as claiming an instance.
+        await sql`SELECT pg_advisory_xact_lock(${lockKey(this.pgSchema)}::bigint)`.execute(q)
+      }
+      await this.assertLease(q)
+      const meta = async (k: string) => (await q.selectFrom('_meta').select('value').where('key', '=', k).executeTakeFirst())?.value
       const live = await meta('live_build')
       if (live === this.id) { ok = true; return }
       if (live) {
-        const r = (await q.all(`SELECT started_at FROM ${this.n('_builds')} WHERE id = ?`, [live]))[0]
+        const r = await q.selectFrom('_builds').select('started_at').where('id', '=', live).executeTakeFirst()
         if (r && Number(r.started_at) > this.startedAt) { this._liveBuild = live; return }
       }
-      for (const v of JSON.parse((await meta('views')) ?? '[]') as string[]) await q.run(`DROP VIEW IF EXISTS ${this.n(v)}`)
-      for (const t of Object.keys(this.schema)) await q.run(`CREATE VIEW ${this.n(t)} AS SELECT * FROM ${this.table(t)}`)
-      const set = `INSERT INTO ${this.n('_meta')} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`
-      await q.run(set, ['views', JSON.stringify(Object.keys(this.schema))])
-      await q.run(set, ['live_build', this.id])
+      for (const v of JSON.parse((await meta('views')) ?? '[]') as string[]) await sql`DROP VIEW IF EXISTS ${this.viewRef(v)}`.execute(q)
+      for (const t of Object.keys(this.schema)) await sql`CREATE VIEW ${this.viewRef(t)} AS SELECT * FROM ${this.tableRef(t)}`.execute(q)
+      for (const [key, value] of [['views', JSON.stringify(Object.keys(this.schema))], ['live_build', this.id]] as const) {
+        await q.insertInto('_meta').values({ key, value }).onConflict((oc) => oc.column('key').doUpdateSet({ value })).execute()
+      }
       ok = true
-    }, { lock: true })
+    })
     if (ok) this._liveBuild = this.id
     return ok
   }
-  async builds(): Promise<{ id: string; hash: string; startedAt: number; heartbeatAt: number; cursor?: bigint }[]> {
-    const rows = await this.backend.all(`SELECT id, hash, started_at, heartbeat_at FROM ${this.n('_builds')} ORDER BY started_at DESC`)
-    return Promise.all(rows.map(async (r) => {
-      const c = await this.getMeta(`cursor:${r.id}`)
-      return { id: r.id, hash: r.hash, startedAt: Number(r.started_at), heartbeatAt: Number(r.heartbeat_at), cursor: c === undefined ? undefined : BigInt(c) }
-    }))
+  async builds(): Promise<{ id: string; hash: string; startedAt: number; heartbeatAt: number }[]> {
+    const rows = await this.k.selectFrom('_builds').select(['id', 'hash', 'started_at', 'heartbeat_at']).orderBy('started_at', 'desc').execute()
+    return rows.map((r) => ({ id: r.id, hash: r.hash, startedAt: Number(r.started_at), heartbeatAt: Number(r.heartbeat_at) }))
   }
   /** Drop an instance's tables and bookkeeping. Never this one, the live one, or one held by a running process. */
   async dropBuild(id: string) {
-    await this.backend.tx(async (q) => {
-      const live = (await q.all(`SELECT value FROM ${this.n('_meta')} WHERE key = 'live_build'`))[0]?.value
+    await this.k.transaction().execute(async (q) => {
+      if (this.dialect === 'postgres') await sql`SELECT pg_advisory_xact_lock(${lockKey(this.pgSchema)}::bigint)`.execute(q)
+      const live = (await q.selectFrom('_meta').select('value').where('key', '=', 'live_build').executeTakeFirst())?.value
       if (id === this.id || id === live) throw new Error(`refusing to drop active build ${id}`)
-      const row = (await q.all(`SELECT tables, heartbeat_at FROM ${this.n('_builds')} WHERE id = ?`, [id]))[0]
+      const row = await q.selectFrom('_builds').select(['tables', 'heartbeat_at']).where('id', '=', id).executeTakeFirst()
       if (row && Date.now() - Number(row.heartbeat_at) <= this.leaseMs) throw new Error(`refusing to drop build ${id}: held by a running process`)
-      for (const t of row ? (JSON.parse(row.tables) as string[]) : []) await q.run(`DROP TABLE IF EXISTS ${this.n(`${t}__${id}`)}`)
-      for (const t of ['_undo', '_pending_logs', '_blocks', '_children']) await q.run(`DELETE FROM ${this.n(t)} WHERE build = ?`, [id])
-      await q.run(`DELETE FROM ${this.n('_meta')} WHERE key IN (?, ?)`, [`cursor:${id}`, `cached_to:${id}`])
-      await q.run(`DELETE FROM ${this.n('_builds')} WHERE id = ?`, [id])
-    }, { lock: true })
+      for (const t of row ? (JSON.parse(row.tables) as string[]) : []) await sql`DROP TABLE IF EXISTS ${this.viewRef(`${t}__${id}`)}`.execute(q)
+      for (const t of ['_undo', '_pending_logs', '_blocks', '_children'] as const) await q.deleteFrom(t).where('build', '=', id).execute()
+      await q.deleteFrom('_meta').where((eb) => eb.or([eb('key', 'like', `cursor:${id}:%`), eb('key', 'like', `cached_to:${id}:%`)])).execute()
+      await q.deleteFrom('_builds').where('id', '=', id).execute()
+    })
   }
   /** Keep the live instance, this one, any held by a running process, and the `keep` most recent others. */
   async pruneBuilds(keep: number): Promise<string[]> {
@@ -710,43 +844,66 @@ export class Store {
     for (const id of dropped) await this.dropBuild(id)
     return dropped
   }
-  /** Empty this instance's tables (for reindex). */
+  /** Empty this instance's tables and undo log (for reindex). */
   async truncate() {
-    await this.backend.tx(async (q) => {
-      for (const t of Object.keys(this.schema)) await q.run(`DELETE FROM ${this.table(t)}`)
-      await q.run(`DELETE FROM ${this.n('_undo')} WHERE build = ?`, [this.id])
+    await this.k.transaction().execute(async (q) => {
+      await this.assertLease(q)
+      for (const t of Object.keys(this.schema)) await sql`DELETE FROM ${this.tableRef(t)}`.execute(q)
+      await q.deleteFrom('_undo').where('build', '=', this.id).execute()
     })
     this.evict()
     for (const t of Object.keys(this.schema)) this.complete.add(t)
   }
   /** Cheap liveness probe for /health. */
   async ping() {
-    await this.backend.all('SELECT 1')
+    await sql`SELECT 1`.execute(this.base)
   }
 }
 
-async function createShared(b: Backend, q: Queryable) {
-  const pg = b.dialect === 'postgres'
-  const n = (x: string) => b.name(x)
-  const logCols = 'block BIGINT NOT NULL, log_index INTEGER NOT NULL, block_hash TEXT NOT NULL, ts BIGINT NOT NULL, tx_hash TEXT NOT NULL, address TEXT NOT NULL, topics TEXT NOT NULL, data TEXT NOT NULL'
-  await q.run(`CREATE TABLE IF NOT EXISTS ${n('_meta')} (key TEXT PRIMARY KEY, value TEXT NOT NULL)`)
-  await q.run(`CREATE TABLE IF NOT EXISTS ${n('_builds')} (id TEXT PRIMARY KEY, hash TEXT NOT NULL, created_at BIGINT NOT NULL, started_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL, tables TEXT NOT NULL)`)
-  await q.run(`CREATE TABLE IF NOT EXISTS ${n('_undo')} (seq ${pg ? 'BIGSERIAL PRIMARY KEY' : 'INTEGER PRIMARY KEY AUTOINCREMENT'}, build TEXT NOT NULL, block BIGINT NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, prev TEXT)`)
-  await q.run(`CREATE INDEX IF NOT EXISTS "_undo_build_block" ON ${n('_undo')} (build, block)`)
-  await q.run(`CREATE TABLE IF NOT EXISTS ${n('_blocks')} (build TEXT NOT NULL, number BIGINT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (build, number))`)
-  await q.run(`CREATE TABLE IF NOT EXISTS ${n('_logs')} (${logCols}, PRIMARY KEY (block, log_index))`)
-  await q.run(`CREATE INDEX IF NOT EXISTS "_logs_address_block" ON ${n('_logs')} (address, block)`)
-  await q.run(`CREATE TABLE IF NOT EXISTS ${n('_pending_logs')} (build TEXT NOT NULL, ${logCols}, PRIMARY KEY (build, block, log_index))`)
-  await q.run(`CREATE TABLE IF NOT EXISTS ${n('_rpc_cache')} (key TEXT PRIMARY KEY, result TEXT NOT NULL)`)
-  await q.run(`CREATE TABLE IF NOT EXISTS ${n('_children')} (build TEXT NOT NULL, address TEXT NOT NULL, contract TEXT NOT NULL, block BIGINT NOT NULL, PRIMARY KEY (build, address, contract))`)
-  await q.run(`CREATE TABLE IF NOT EXISTS ${n('_coverage')} (filter TEXT PRIMARY KEY, "from" BIGINT NOT NULL, "to" BIGINT NOT NULL)`)
+async function createShared(q: Transaction<Internal>, pg: boolean) {
+  const s = q.schema
+  const big = 'bigint' as const
+  await s.createTable('_meta').ifNotExists().addColumn('key', 'text', (c) => c.primaryKey()).addColumn('value', 'text', (c) => c.notNull()).execute()
+  await s.createTable('_builds').ifNotExists()
+    .addColumn('id', 'text', (c) => c.primaryKey()).addColumn('hash', 'text', (c) => c.notNull()).addColumn('owner', 'text', (c) => c.notNull())
+    .addColumn('created_at', big, (c) => c.notNull()).addColumn('started_at', big, (c) => c.notNull()).addColumn('heartbeat_at', big, (c) => c.notNull())
+    .addColumn('tables', 'text', (c) => c.notNull()).execute()
+  await s.createTable('_undo').ifNotExists()
+    .addColumn('seq', pg ? 'bigserial' : 'integer', (c) => (pg ? c.primaryKey() : c.primaryKey().autoIncrement()))
+    .addColumn('build', 'text', (c) => c.notNull()).addColumn('chain_id', big, (c) => c.notNull()).addColumn('block', big, (c) => c.notNull())
+    .addColumn('tbl', 'text', (c) => c.notNull()).addColumn('pk', 'text', (c) => c.notNull()).addColumn('prev', 'text').execute()
+  await s.createIndex('_undo_build_chain_block').ifNotExists().on('_undo').columns(['build', 'chain_id', 'block']).execute()
+  await s.createTable('_blocks').ifNotExists()
+    .addColumn('build', 'text', (c) => c.notNull()).addColumn('chain_id', big, (c) => c.notNull()).addColumn('number', big, (c) => c.notNull()).addColumn('hash', 'text', (c) => c.notNull())
+    .addPrimaryKeyConstraint('_blocks_pk', ['build', 'chain_id', 'number']).execute()
+  const logCols = (b: any) =>
+    b.addColumn('chain_id', big, (c: any) => c.notNull()).addColumn('block', big, (c: any) => c.notNull()).addColumn('log_index', big, (c: any) => c.notNull())
+      .addColumn('block_hash', 'text', (c: any) => c.notNull()).addColumn('ts', big, (c: any) => c.notNull()).addColumn('tx_hash', 'text', (c: any) => c.notNull())
+      .addColumn('address', 'text', (c: any) => c.notNull()).addColumn('topics', 'text', (c: any) => c.notNull()).addColumn('data', 'text', (c: any) => c.notNull())
+  await logCols(s.createTable('_logs').ifNotExists()).addPrimaryKeyConstraint('_logs_pk', ['chain_id', 'block', 'log_index']).execute()
+  await s.createIndex('_logs_chain_address_block').ifNotExists().on('_logs').columns(['chain_id', 'address', 'block']).execute()
+  await logCols(s.createTable('_pending_logs').ifNotExists().addColumn('build', 'text', (c) => c.notNull())).addPrimaryKeyConstraint('_pending_logs_pk', ['build', 'chain_id', 'block', 'log_index']).execute()
+  await s.createTable('_rpc_cache').ifNotExists().addColumn('key', 'text', (c) => c.primaryKey()).addColumn('result', 'text', (c) => c.notNull()).execute()
+  await s.createTable('_children').ifNotExists()
+    .addColumn('build', 'text', (c) => c.notNull()).addColumn('chain_id', big, (c) => c.notNull()).addColumn('address', 'text', (c) => c.notNull())
+    .addColumn('contract', 'text', (c) => c.notNull()).addColumn('block', big, (c) => c.notNull())
+    .addPrimaryKeyConstraint('_children_pk', ['build', 'chain_id', 'address', 'contract']).execute()
+  await s.createTable('_coverage').ifNotExists()
+    .addColumn('chain_id', big, (c) => c.notNull()).addColumn('filter', 'text', (c) => c.notNull()).addColumn('from', big, (c) => c.notNull()).addColumn('to', big, (c) => c.notNull())
+    .addPrimaryKeyConstraint('_coverage_pk', ['chain_id', 'filter']).execute()
 }
 
-function logValues(l: LogRow): unknown[] {
-  return [Number(l.block), l.logIndex, l.blockHash, Number(l.ts), l.txHash, l.address, JSON.stringify(l.topics), l.data]
+function logValues(chainId: number, l: LogRow): unknown[] {
+  return [chainId, Number(l.block), l.logIndex, l.blockHash, Number(l.ts), l.txHash, l.address, JSON.stringify(l.topics), l.data]
 }
+export class LeaseLostError extends Error {}
 function conflictError(table: string, e: unknown) {
   return new Error(`insert conflict on ${table}: ${(e as Error).message}`)
+}
+function lockKey(schema: string) {
+  let h = 0n
+  for (const c of `evm-indexer:${schema}`) h = (h * 31n + BigInt(c.charCodeAt(0))) & 0x7fffffffffffffffn
+  return String(h)
 }
 function hashStr(s: string) {
   let h = 0

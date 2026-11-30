@@ -1,10 +1,12 @@
 {
-  "name": "@local/evm-indexer",
+  "name": "evm-indexer-t3",
   "version": "0.0.1",
   "private": true,
   "type": "module",
   "main": "src/index.ts",
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "tsc -p tsconfig.build.json",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },
@@ -14,7 +16,22 @@
   "devDependencies": {
     "bun-types": "^1.2.8",
     "marked": "^17",
-    "typescript": "5.9.3",
     "viem": "^2.41.2"
-  }
+  },
+  "dependencies": {
+    "kysely": "^0.29.9",
+    "typescript": "5.9.3"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./schema": {
+      "bun": "./src/schema.ts",
+      "types": "./dist/schema.d.ts",
+      "default": "./dist/schema.js"
+    }
+  },
+  "files": [
+    "src",
+    "dist"
+  ]
 }

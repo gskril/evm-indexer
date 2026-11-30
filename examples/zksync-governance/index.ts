@@ -3,7 +3,8 @@
  * indexer/src/{Governor,Token,CappedMinter}.ts. ABIs come straight from the
  * repo's `shared` package.
  *
- *   RPC=... WS=... DB=gov.db PORT=42069 bun examples/zksync-governance.ts
+ *   RPC=... WS=... DB=gov.db PORT=42069 bun examples/zksync-governance/index.ts
+ *   DATABASE_URL=postgres://... (production)
  */
 import { type Tokens, marked } from 'marked'
 import type { AbiEvent } from 'viem'
@@ -16,8 +17,9 @@ import {
   ZkProtocolGovernor,
   ZkToken,
   ZkTokenGovernor,
-} from '../../zksync-governance/shared/src/contracts/index.ts'
-import { createIndexer } from '../src/index.ts'
+} from './contracts/index.ts'
+import { createIndexer } from '../../src/index.ts'
+import { schema } from './schema.ts'
 
 const env = process.env
 const bench = env.BENCH_RANGE === '1' // same fixed range as the Ponder baseline
@@ -25,62 +27,33 @@ const bench = env.BENCH_RANGE === '1' // same fixed range as the Ponder baseline
 const back = env.START_BACK ? -Number(env.START_BACK) : env.START ? Number(env.START) : undefined
 
 export const indexer = createIndexer({
-  chainId: 324,
-  rpc: (env.RPC ?? '').split(',').filter(Boolean),
-  ws: env.WS,
+  chains: {
+    zksync: {
+      id: 324,
+      rpc: (env.RPC ?? '').split(',').filter(Boolean),
+      ws: env.WS,
+              // zkSync Era has a single sequencer and doesn't reorg in practice. Its `finalized` tag
+      // (L1-executed batches) lags ~23h, which would put ~13k blocks in the reorg-protected window.
+      // N confirmations keeps a small undo window instead.
+      finality: { confirmations: Number(env.CONFIRMATIONS ?? 64) },
+    },
+  },
   // Postgres in production (DATABASE_URL), a SQLite file otherwise.
   database: env.DATABASE_URL ?? env.DB ?? 'gov.db',
   databaseSchema: env.DATABASE_SCHEMA,
-  stopAtBlock: env.STOP_AT ? BigInt(env.STOP_AT) : undefined,
   version: env.VERSION,
-  concurrency: Number(env.CONCURRENCY ?? 4),
-  // zkSync Era has a single sequencer and doesn't reorg in practice. Its `finalized` tag
-  // (L1-executed batches) lags ~23h, which would put ~13k blocks in the reorg-protected window.
-  // N confirmations keeps a small undo window instead.
-  finality: { confirmations: Number(env.CONFIRMATIONS ?? 64) },
-  schema: {
-    proposal: {
-      primaryKey: 'id',
-      columns: {
-        id: 'bigint', title: 'text', createdAtBlock: 'bigint', createdAtTimestamp: 'bigint', queuedAtTimestamp: 'bigint',
-        executedAtTimestamp: 'bigint', canceledAtTimestamp: 'bigint', quorum: 'bigint', forVotes: 'bigint', againstVotes: 'bigint',
-        abstainVotes: 'bigint', createTransaction: 'hex', executeTransaction: 'hex', descriptionHash: 'hex', governor: 'hex',
-        summary: 'text', proposer: 'hex', targets: 'json', values: 'json', signatures: 'json', calldatas: 'json',
-        startTimestamp: 'bigint', endTimestamp: 'bigint', description: 'text',
-      },
-    },
-    proposalCanceledEvent: { primaryKey: 'id', columns: { id: 'text', timestamp: 'bigint', proposalId: 'bigint' } },
-    proposalCreatedEvent: {
-      primaryKey: 'id',
-      columns: { id: 'text', timestamp: 'bigint', proposalId: 'bigint', proposer: 'hex', targets: 'json', values: 'json', signatures: 'json', calldatas: 'json', voteStart: 'bigint', voteEnd: 'bigint', description: 'text' },
-    },
-    proposalExtendedEvent: { primaryKey: 'id', columns: { id: 'text', timestamp: 'bigint', proposalId: 'bigint', extendedDeadline: 'bigint' } },
-    proposalExecutedEvent: { primaryKey: 'id', columns: { id: 'text', timestamp: 'bigint', transaction: 'hex', proposalId: 'bigint' } },
-    proposalQueuedEvent: { primaryKey: 'id', columns: { id: 'text', timestamp: 'bigint', proposalId: 'bigint', eta: 'bigint' } },
-    timelockChangeEvent: { primaryKey: 'id', columns: { id: 'text', timestamp: 'bigint', oldTimelock: 'hex', newTimelock: 'hex' } },
-    voteCastEvent: {
-      primaryKey: 'id',
-      indexes: [['proposalId'], ['voter']],
-      columns: { id: 'text', timestamp: 'bigint', transaction: 'hex', voter: 'hex', proposalId: 'bigint', proposalStartTimestamp: 'bigint', support: 'int', weight: 'bigint', reason: 'text' },
-    },
-    account: { primaryKey: 'address', indexes: [['votes']], columns: { address: 'hex', delegate: 'hex', votes: 'bigint' } },
-    delegateChangedEvent: { primaryKey: 'id', columns: { id: 'text', timestamp: 'bigint', delegator: 'hex', fromDelegate: 'hex', toDelegate: 'hex' } },
-    delegateVotesChangedEvent: { primaryKey: 'id', columns: { id: 'text', timestamp: 'bigint', delegate: 'hex', previousBalance: 'bigint', newBalance: 'bigint' } },
-    cappedMinterCreatedEvent: { primaryKey: 'id', columns: { id: 'text', timestamp: 'bigint', minter: 'hex' } },
-    cappedMinter: {
-      primaryKey: 'address',
-      columns: { address: 'hex', createdAt: 'int', mintable: 'hex', admin: 'hex', cap: 'bigint', minted: 'bigint', startTime: 'int', expirationTime: 'int', minter: 'hex' },
-    },
-  },
+  schema,
   contracts: {
     Governor: {
+      chain: 'zksync',
       abi: ZkTokenGovernor.abi,
       address: [ZkTokenGovernor.address, ZkProtocolGovernor.address, ZkGovOpsGovernor.address],
       startBlock: back ?? ZkProtocolGovernor.startBlock,
     },
-    Token: { abi: ZkToken.abi, address: ZkToken.address, startBlock: back ?? (bench ? 55_000_000 : ZkToken.startBlock) },
-    CappedMinterFactory: { abi: ZkCappedMinterV2Factory.abi, address: ZkCappedMinterV2Factory.address, startBlock: back ?? ZkCappedMinterV2Factory.startBlock },
+    Token: { chain: 'zksync', abi: ZkToken.abi, address: ZkToken.address, startBlock: back ?? (bench ? 55_000_000 : ZkToken.startBlock) },
+    CappedMinterFactory: { chain: 'zksync', abi: ZkCappedMinterV2Factory.abi, address: ZkCappedMinterV2Factory.address, startBlock: back ?? ZkCappedMinterV2Factory.startBlock },
     CappedMinter: {
+      chain: 'zksync',
       abi: ZkCappedMinterV2.abi,
       startBlock: back ?? ZkCappedMinterV2Factory.startBlock,
       factory: { address: ZkCappedMinterV2Factory.address, event: ZkCappedMinterV2Factory.abi[1] as AbiEvent, parameter: 'minterAddress' },
@@ -98,7 +71,7 @@ indexer.on('Governor:ProposalCreated', async ({ event, db, client }) => {
   const a = event.args
   const values = a.values.map((v: bigint) => String(v))
   await db.insert('proposalCreatedEvent', { id: event.id, timestamp: event.block.timestamp, proposalId: a.proposalId, proposer: a.proposer, targets: a.targets, values, signatures: a.signatures, calldatas: a.calldatas, voteStart: a.voteStart, voteEnd: a.voteEnd, description: a.description })
-  const quorum = await client.readContract<bigint>({ abi: ZkTokenGovernor.abi, address: event.log.address, functionName: 'quorum', args: [event.block.timestamp - 1n] })
+  const quorum = await client.readContract({ abi: ZkTokenGovernor.abi, address: event.log.address, functionName: 'quorum', args: [event.block.timestamp - 1n] })
   await db.insert('proposal', {
     id: a.proposalId, title: getTitle(a.description), createdAtBlock: event.block.number, createdAtTimestamp: event.block.timestamp,
     quorum, forVotes: 0n, againstVotes: 0n, abstainVotes: 0n, createTransaction: event.transaction.hash,
@@ -193,12 +166,14 @@ if (import.meta.main) {
   await indexer.start()
   if (env.RUN_SECS) {
     await Bun.sleep(Number(env.RUN_SECS) * 1000)
-    console.log(JSON.stringify({ block: String(indexer.currentBlock), mode: indexer.headMode, totalRequests: indexer.totalRequests(), ...indexer.rpc.stats, metrics: indexer.metrics }, null, 2))
+    const c = indexer.chain('zksync')
+    console.log(JSON.stringify({ block: String(c.cursor), mode: c.headMode, totalRequests: indexer.totalRequests(), ...c.rpc.stats, metrics: c.metrics }, null, 2))
     await indexer.close()
     process.exit(0)
   }
-  if (indexer['cfg'].stopAtBlock !== undefined) {
+  if (env.STOP_AT) {
     const secs = ((Date.now() - t0) / 1000).toFixed(1)
-    console.log(JSON.stringify({ seconds: Number(secs), totalRequests: indexer.totalRequests(), ...indexer.rpc.stats, metrics: indexer.metrics }, null, 2))
+    const c = indexer.chain('zksync')
+    console.log(JSON.stringify({ seconds: Number(secs), totalRequests: indexer.totalRequests(), ...c.rpc.stats, metrics: c.metrics }, null, 2))
   }
 }
