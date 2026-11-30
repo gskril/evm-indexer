@@ -1,6 +1,6 @@
 /**
  * zkSync governance schema. Plain data with no runtime dependencies besides
- * `evm-indexer/schema`, so the API can import it for typed queries:
+ * `evm-indexer-t3/schema`, so the API can import it for typed queries:
  *
  *   const db = new Kysely<Database<typeof schema>>({ dialect, plugins: [new IndexerPlugin(schema)] })
  */
