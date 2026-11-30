@@ -63,6 +63,12 @@ export type ChainConfig = {
   pollingIntervalMs?: number
   /** Recycle the websocket if no head arrives for this long. Default 60s. */
   wsStaleAfterMs?: number
+  /**
+   * While following the head, log a one-line summary this often: block, lag, head mode, and
+   * blocks/logs/RPC requests/reorgs since the last line. A warning if no new head arrived in that
+   * time. Default 60s; 0 disables.
+   */
+  statusLogIntervalMs?: number
   /** Skip eth_getLogs for tip blocks whose logsBloom rules them out. Default true. */
   useBloom?: boolean
   /** How often to re-read the finalized block (moves logs into the shared cache, prunes undo). Default 60s. */
@@ -426,11 +432,33 @@ class ChainSync {
       log: (m) => this.log(m),
     })
     this.watcher.start()
+    this.startStatusLog()
+  }
+
+  private statusTimer?: ReturnType<typeof setInterval>
+  private startStatusLog() {
+    const ms = this.cfg.statusLogIntervalMs ?? 60_000
+    if (!ms || this.statusTimer) return
+    const snap = () => ({ cursor: this.cursor, head: this.lastHead?.number, logs: this.metrics.logs, rpc: this.totalRequests(), reorgs: this.metrics.reorgs })
+    let prev = snap()
+    this.statusTimer = setInterval(() => {
+      const now = snap()
+      const mode = this.watcher?.mode ?? 'http'
+      const dur = ms % 1000 === 0 ? `${ms / 1000}s` : `${ms}ms`
+      const lag = now.head !== undefined && now.head > now.cursor ? now.head - now.cursor : 0n
+      const since = `last ${dur}: +${now.cursor - prev.cursor} blocks, +${now.logs - prev.logs} logs, +${now.rpc - prev.rpc} rpc, ${now.reorgs - prev.reorgs} reorgs`
+      if (now.head === undefined || now.head === prev.head) this.log(`warning: no new head for ${dur} (${mode}); at block ${now.cursor} · ${since}`)
+      else this.log(`live at block ${now.cursor} (lag ${lag}, ${mode}) · ${since}`)
+      prev = now
+    }, ms)
+    this.statusTimer.unref?.()
   }
 
   stop() {
     if (this.phase !== 'failed') this.phase = 'stopped'
     this.watcher?.stop()
+    clearInterval(this.statusTimer)
+    this.statusTimer = undefined
   }
 
   status(readiness: IndexerConfig['readiness'] = {}): ChainStatus {
