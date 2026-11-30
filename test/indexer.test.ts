@@ -42,7 +42,7 @@ const schema = {
   totals: table({ who: t.hex().primaryKey(), total: t.bigint().notNull() }),
   incs: table({ id: t.text().primaryKey(), who: t.hex().notNull(), amount: t.bigint().notNull(), block: t.bigint().notNull() }),
 }
-const CHAIN_KEYS = new Set(['ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'initialBlockRange', 'tipDistance', 'finality', 'useBloom'])
+const CHAIN_KEYS = new Set(['ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'initialBlockRange', 'maxChunkLogs', 'concurrency', 'tipDistance', 'finality', 'useBloom'])
 function split(opts: Record<string, any>) {
   const chainOpts: Record<string, any> = {}
   const rest: Record<string, any> = {}
@@ -691,4 +691,19 @@ test('a too-many-results error shrinks the range only for that stretch; a block-
   // Once the limit is known, no request exceeds it: only the first (concurrent) round can.
   const oversized = rangedLogFetches(c2, 0).filter((f) => Number(f.toBlock) - Number(f.fromBlock) + 1 > 25)
   expect(oversized.length).toBeLessThanOrEqual(4)
+})
+
+test('dense ranges are fetched and applied in bounded pieces, in order', async () => {
+  // 3 logs in every block, plus a provider result limit, so pieces end mid-range.
+  const c = chain(300, (i) => (i > 0 ? [{ who: A, amount: BigInt(i) }, { who: B, amount: 1n }, { who: A, amount: 2n }] : []))
+  c.maxLogs = 40
+  c.finalizedLag = 0
+  const seen: bigint[] = []
+  const ix = indexer(c, { tipDistance: 1000, stopAtBlock: 300, initialBlockRange: 120, maxChunkLogs: 50, concurrency: 3 }, (amount) => { if (amount > 2n) seen.push(amount) })
+  await ix.start()
+  expect((await state(ix)).totals).toEqual(truth(c).totals)
+  // Every block's first log was handled exactly once, in block order.
+  expect(seen).toEqual(Array.from({ length: 298 }, (_, k) => BigInt(k + 3)))
+  // No single fetch returned more than the result limit (pieces stayed small).
+  expect(rangedLogFetches(c, 0).length).toBeGreaterThan(300 * 3 / 50)
 })

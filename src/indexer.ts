@@ -54,6 +54,8 @@ export type ChainConfig = {
   initialBlockRange?: number
   /** Concurrent eth_getLogs requests during backfill. Default 4. */
   concurrency?: number
+  /** Logs held per backfill fetch before they're processed; bounds memory on dense ranges. Default 20,000. */
+  maxChunkLogs?: number
   /** Blocks near head processed one-by-one by hash. Default 10. */
   tipDistance?: number
   pollingIntervalMs?: number
@@ -213,7 +215,7 @@ function placements(contracts: Record<string, ContractConfig>, chainName: string
 /** One chain's sync loop. */
 class ChainSync {
   readonly rpc: HttpRpc
-  readonly cfg: Required<Pick<ChainConfig, 'maxBlockRange' | 'initialBlockRange' | 'concurrency' | 'tipDistance' | 'pollingIntervalMs' | 'useBloom'>> & ChainConfig
+  readonly cfg: Required<Pick<ChainConfig, 'maxBlockRange' | 'initialBlockRange' | 'concurrency' | 'maxChunkLogs' | 'tipDistance' | 'pollingIntervalMs' | 'useBloom'>> & ChainConfig
   readonly id: number
   phase: Phase = 'starting'
   lastError?: string
@@ -242,7 +244,7 @@ class ChainSync {
     config: ChainConfig,
     private ix: Indexer<any, any, any>,
   ) {
-    this.cfg = { maxBlockRange: 100_000, initialBlockRange: 10_000, concurrency: 4, tipDistance: 10, pollingIntervalMs: 2_000, useBloom: true, ...config }
+    this.cfg = { maxBlockRange: 100_000, initialBlockRange: 10_000, concurrency: 4, maxChunkLogs: 20_000, tipDistance: 10, pollingIntervalMs: 2_000, useBloom: true, ...config }
     this.id = config.id
     this.rangeEstimate = this.cfg.initialBlockRange
     this.rpc = new HttpRpc({ urls: Array.isArray(config.rpc) ? config.rpc : [config.rpc] })
@@ -475,7 +477,15 @@ class ChainSync {
 
   /** eth_getLogs over [from,to], shrinking on range/size errors and adapting the range estimate. */
   private async getLogs(from: bigint, to: bigint, addresses: string[], topics: string[]): Promise<RawLog[]> {
-    if (addresses.length === 0 || topics.length === 0) return []
+    return (await this.getLogsUpTo(from, to, addresses, topics, Infinity)).logs
+  }
+
+  /**
+   * Like getLogs, but stops once about `maxLogs` logs are in hand and returns how far it got
+   * (`to`), so dense stretches (an airdrop: millions of logs) are processed in bounded pieces.
+   */
+  private async getLogsUpTo(from: bigint, to: bigint, addresses: string[], topics: string[], maxLogs: number): Promise<{ logs: RawLog[]; to: bigint }> {
+    if (addresses.length === 0 || topics.length === 0) return { logs: [], to }
     const out: RawLog[] = []
     // Address lists can be large with factories; keep each request reasonable.
     for (let i = 0; i < addresses.length; i += 500) {
@@ -484,6 +494,11 @@ class ChainSync {
       let f = from
       let t = to
       while (f <= to) {
+        if (out.length >= maxLogs) {
+          // Budget reached: later address batches stop at the same block.
+          to = f - 1n
+          break
+        }
         try {
           const logs = await this.rpc.request<RawLog[]>('eth_getLogs', [{ fromBlock: hex(f), toBlock: hex(t), address: batch, topics: [topics] }])
           for (const l of logs) out.push(l) // no spread: dense ranges return 10k+ logs
@@ -513,7 +528,7 @@ class ChainSync {
         }
       }
     }
-    return out
+    return { logs: out, to }
   }
 
   /**
@@ -703,25 +718,36 @@ class ChainSync {
     const total = Number(to - from + 1n)
     this.log(`backfill ${from} -> ${to} (${total} blocks)`)
     type Chunk = { from: bigint; to: bigint; logs: RawLog[]; fetched: { addresses: string[]; topics: string[] } }
-    const queue: { p: Promise<Chunk>; done?: Chunk }[] = []
+    type Item = { p: Promise<Chunk>; done?: Chunk; until: bigint }
+    const queue: Item[] = []
+    // Each fetch stops after ~maxChunkLogs logs; the rest of its range is fetched next, in order.
+    const fetchItem = (f: bigint, t: bigint): Item => {
+      const filter = this.filterFor(f, t)
+      const item: Item = { p: undefined as any, until: t }
+      item.p = this.getLogsUpTo(f, t, filter.addresses, filter.topics, this.cfg.maxChunkLogs).then((r) => (item.done = { from: f, to: r.to, logs: r.logs, fetched: filter }))
+      item.p.catch(() => {}) // surfaced when awaited
+      return item
+    }
+    const take = async () => {
+      const item = queue.shift()!
+      const chunk = await item.p
+      if (chunk.to < item.until) queue.unshift(fetchItem(chunk.to + 1n, item.until))
+      return chunk
+    }
     let next = from
     let lastLog = 0
     while ((next <= to || queue.length > 0) && !this.stopped) {
       while (queue.length < this.cfg.concurrency && next <= to) {
         const f = next
         const t = f + BigInt(this.rangeEstimate) - 1n > to ? to : f + BigInt(this.rangeEstimate) - 1n
-        const filter = this.filterFor(f, t)
-        const item: (typeof queue)[number] = { p: undefined as any }
-        item.p = this.getLogs(f, t, filter.addresses, filter.topics).then((logs) => (item.done = { from: f, to: t, logs, fetched: filter }))
-        item.p.catch(() => {}) // surfaced when awaited
-        queue.push(item)
+        queue.push(fetchItem(f, t))
         next = t + 1n
       }
-      let chunk = await queue.shift()!.p
+      let chunk = await take()
       let logs = await this.resolveChildren(chunk.logs, chunk.from, chunk.to, chunk.fetched)
       // If commits are the bottleneck, ranges that already arrived are merged into one transaction.
       while (queue[0]?.done && logs.length < 5_000) {
-        chunk = queue.shift()!.done!
+        chunk = await take()
         logs = logs.concat(await this.resolveChildren(chunk.logs, chunk.from, chunk.to, chunk.fetched))
       }
       await this.applyRange(chunk.to, logs, [])
@@ -988,9 +1014,17 @@ class ChainSync {
     this.cursor = this.setupBlock
     const cached = this.store.getCachedTo(this.id)
     const upTo = cached !== undefined && cached < to ? cached : to
-    const logs = [...(await this.store.logsBetween(this.id, this.setupBlock, upTo)), ...(await this.store.pendingLogs(this.id, to))].map(rowToLog)
     // Coverage and the cache boundary are unchanged: these logs are already where they belong.
-    await this.applyRange(to, logs, [], { cache: false, cover: false })
+    // Replayed in chunks of ~5000 logs so memory stays bounded on large histories.
+    let b = this.setupBlock
+    while (b < upTo) {
+      const next = await this.store.nthLogBlock(this.id, b, upTo, 5000)
+      let end = next !== undefined ? next - 1n : upTo
+      if (end <= b) end = next! // one block with > 5000 logs
+      await this.applyRange(end, (await this.store.logsBetween(this.id, b, end)).map(rowToLog), [], { cache: false, cover: false })
+      b = end
+    }
+    await this.applyRange(to, (await this.store.pendingLogs(this.id, to)).map(rowToLog), [], { cache: false, cover: false })
   }
 
   /**
@@ -1052,10 +1086,10 @@ class ChainSync {
       this.log(`cache gap ${g.from}-${g.to} for ${g.filters.length} filter(s); fetching`)
       for (let f = g.from; f <= g.to; ) {
         const t = f + BigInt(this.rangeEstimate) - 1n > g.to ? g.to : f + BigInt(this.rangeEstimate) - 1n
-        const logs = await this.getLogs(f, t, [...g.addresses], [...g.topics])
-        await this.ensureTimestamps(logs)
-        await this.store.cacheLogs(this.id, logs.map(toLogRow))
-        f = t + 1n
+        const r = await this.getLogsUpTo(f, t, [...g.addresses], [...g.topics], this.cfg.maxChunkLogs)
+        await this.ensureTimestamps(r.logs)
+        await this.store.cacheLogs(this.id, r.logs.map(toLogRow))
+        f = r.to + 1n
       }
       await this.store.extendCoverage(this.id, g.filters, g.from, g.to)
     }
