@@ -1,6 +1,6 @@
 /** More compile-time checks (see types.check.ts): strict handler keys/args and exact db patches. */
 import { parseAbi } from 'viem'
-import { createIndexer, t, table } from '../src/index.ts'
+import { createIndexer, type Row, t, table } from '../src/index.ts'
 import { COUNTER, counterAbi } from './mock-chain.ts'
 
 const schema = {
@@ -79,3 +79,20 @@ createIndexer({ chains: { a: { id: 1, rpc: 'http://x' } }, database: ':memory:',
 createIndexer({ chains: { a: { id: 1, rpc: 'http://x' } }, database: ':memory:', schema, contracts: { L: { abi: counterAbi as import('viem').Abi, chain: 'a', address: COUNTER, startBlock: 0 } } })
 // an ABI with no events is still allowed (e.g. only used for readContract)
 createIndexer({ chains: { a: { id: 1, rpc: 'http://x' } }, database: ':memory:', schema, contracts: { V: { abi: parseAbi(['function value() view returns (uint256)']), chain: 'a', address: COUNTER, startBlock: 0 } } })
+
+// Regressions caught in review: spreading the existing row, Partial<Row> helpers, and no bogus ABI error on other config mistakes.
+ix.on('C:Inc', async ({ event, db }) => {
+  await db.update('acct', { address: event.args.who }, (r) => ({ ...r, votes: r.votes + event.args.amount }))
+  const bump = (r: Row<typeof schema.acct>): Partial<Row<typeof schema.acct>> => ({ votes: r.votes + 1n })
+  await db.upsert('acct', { address: event.args.who, votes: 0n }, bump)
+  // @ts-expect-error unknown column alongside a spread
+  await db.update('acct', { address: event.args.who }, (r) => ({ ...r, bogus: 1 }))
+})
+
+// Factory parameter must be an input of the factory event, on single- and multi-chain placements.
+const chains2 = { a: { id: 1, rpc: 'http://x' }, b: { id: 2, rpc: 'http://y' } }
+createIndexer({ chains: chains2, database: ':memory:', schema, contracts: { F: { abi: counterAbi, chain: 'a', startBlock: 0, factory: { address: COUNTER, event: overloadAbi[0], parameter: 'to' } } } })
+// @ts-expect-error not an input of Transfer
+createIndexer({ chains: chains2, database: ':memory:', schema, contracts: { F: { abi: counterAbi, chain: 'a', startBlock: 0, factory: { address: COUNTER, event: overloadAbi[0], parameter: 'nope' } } } })
+// @ts-expect-error not an input of Transfer (multi-chain placement)
+createIndexer({ chains: chains2, database: ':memory:', schema, contracts: { F: { abi: counterAbi, chain: { a: { startBlock: 0 }, b: { startBlock: 0, factory: { address: COUNTER, event: overloadAbi[0], parameter: 'nope' } } } } } })

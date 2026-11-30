@@ -1285,13 +1285,29 @@ function toLogRow(l: RawLog): LogRow {
   return { block: BigInt(l.blockNumber), logIndex: Number(l.logIndex), blockHash: l.blockHash, ts: BigInt(l.blockTimestamp!), txHash: l.transactionHash, address: l.address.toLowerCase(), topics: l.topics, data: l.data }
 }
 
-/** Rejects ABIs typed as `Abi`/`any`: without literal types, event names and args can't be checked. */
-type RequireConstAbis<C> = {
-  [N in keyof C]: C[N] extends { abi: infer A extends Abi } ? (string extends EventNames<A> ? { abi: 'declare this ABI `as const` (or build it with parseAbi) so handlers are typed' } : unknown) : unknown
-}
+/** Contracts whose ABI is typed as `Abi`/`any`: without literal types, event names and args can't be checked. */
+type LooseAbiContracts<C> = { [N in keyof C]: C[N] extends { abi: infer A extends Abi } ? (string extends EventNames<A> ? N : never) : never }[keyof C]
+// When another part of the contracts config fails to type-check, C falls back to its constraint
+// (string keys, loose ABIs); skip the check then so only the real error is reported.
+type RequireConstAbis<C> = string extends keyof C ? unknown : [LooseAbiContracts<C>] extends [never]
+  ? unknown
+  : { contracts: { [N in LooseAbiContracts<C>]: { abi: 'declare this ABI `as const` (or build it with parseAbi) so handlers are typed' } } }
+
+/** Factory placements whose `parameter` isn't an input of the factory event (a typo would index no children). */
+type BadFactory<P> = P extends { factory: { event: { inputs: readonly (infer I)[] }; parameter: infer X } }
+  ? X extends (I extends { name?: infer Nm } ? Nm : never) ? false : true
+  : false
+type BadFactoryContracts<C> = {
+  [N in keyof C]: C[N] extends { chain: string }
+    ? (BadFactory<C[N]> extends false ? never : N)
+    : C[N] extends { chain: infer M } ? ({ [K in keyof M]: BadFactory<M[K]> }[keyof M] extends false ? never : N) : never
+}[keyof C]
+type RequireValidFactories<C> = string extends keyof C ? unknown : [BadFactoryContracts<C>] extends [never]
+  ? unknown
+  : { contracts: { [N in BadFactoryContracts<C>]: { 'factory.parameter must name an input of factory.event': true } } }
 
 export function createIndexer<const S extends Schema, const Ch extends Record<string, ChainConfig>, const C extends Record<string, ContractConfig<Abi, Extract<keyof Ch, string>>>>(
-  config: IndexerConfig<S, C, Ch> & { contracts: RequireConstAbis<C> },
+  config: IndexerConfig<S, C, Ch> & RequireConstAbis<C> & RequireValidFactories<C>,
 ) {
   return new Indexer<S, C, Ch>(config)
 }
