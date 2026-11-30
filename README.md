@@ -2,6 +2,16 @@
 
 A small, provider-agnostic EVM event indexer library for Bun. It uses only standard JSON-RPC (`eth_getLogs`, `eth_getBlockByNumber`, `eth_call`, `eth_subscribe`), so any archive endpoint works. It indexes any number of chains into one Postgres or SQLite database, and both the handler and reader APIs are fully typed.
 
+## Install
+
+Install the `release` branch. CI publishes it from `main` with the Node build of `evm-indexer-t3/schema` included, so there's no install script to allow:
+
+```sh
+bun add github:gskril/evm-indexer-t3#release   # or npm / pnpm add
+```
+
+`main` is source only. Each release is also tagged `build-<sha>`, so a lockfile pinned to an older build keeps resolving. While the repo is private, npm and pnpm install through your git credentials. Bun downloads GitHub dependencies as unauthenticated tarballs, so it needs `git+ssh://git@github.com/gskril/evm-indexer-t3.git#release` and an SSH key.
+
 ```ts
 // schema.ts: no runtime dependencies, so your API can import it for typed queries
 import { t, table } from 'evm-indexer-t3/schema'
