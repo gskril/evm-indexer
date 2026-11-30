@@ -79,6 +79,8 @@ export function table<C extends Columns, const P extends readonly (keyof C & str
   if (pk.length === 0) throw new Error(`table has no primary key (columns: ${Object.keys(columns).join(', ')})`)
   if (opts.primaryKey?.length && fromCols.length) throw new Error('use either column.primaryKey() or the primaryKey option, not both')
   for (const c of pk) if (!columns[c]) throw new Error(`primary key column ${c} is not defined`)
+  // jsonb normalizes values (key order, whitespace), so a JSON key wouldn't round-trip for lookups.
+  for (const c of pk) if (columns[c]!.kind === 'json') throw new Error(`primary key column ${c} can't be json; use text, hex, int, bigint or bool`)
   const cols = { ...columns } as Columns
   for (const c of pk) cols[c] = new Column(cols[c]!.kind, true, true)
   return new Table(cols as C, pk as any, opts.indexes ?? [])

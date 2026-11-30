@@ -211,6 +211,46 @@ test('a restarted run resumes from its saved cursor and says so', async () => {
   expect(logs.filter((m) => /backfill \d/.test(m)).at(-1)).toMatch(/backfill 100\.0% block 80 \(0 left\)/)
 })
 
+// Many distinct accounts, some seen again later: lookups of new keys are ruled out by the key filter,
+// lookups of old ones must still find them after the cache was evicted.
+const manyKeys = (i: number): MockLog[] => [
+  { who: `0x${(0x1000 + i).toString(16).padStart(40, '0')}` as `0x${string}`, amount: BigInt(i) },
+  { who: `0x${(0x1000 + Math.floor(i / 3)).toString(16).padStart(40, '0')}` as `0x${string}`, amount: 1n },
+]
+
+test('tiny row cache: resuming onto existing tables builds the key filter and stays exact', async () => {
+  const c = chain(120, manyKeys)
+  c.finalizedLag = 0
+  const db = sharedDb()
+  const first = indexer(c, { ...db, stopAtBlock: 50, initialBlockRange: 7, maxCacheRows: 5 })
+  await first.start()
+  await first.close()
+  // A new process: tables are not empty, so the filter is built by scanning their keys.
+  const second = indexer(c, { ...db, stopAtBlock: 120, initialBlockRange: 7, maxCacheRows: 5 })
+  await second.start()
+  expect(await viewState(second)).toEqual(truth(c))
+  // And a rebuild with eviction after every chunk gives the same result.
+  await second.reindex()
+  expect(await viewState(second)).toEqual(truth(c))
+})
+
+test('tiny row cache: reorgs that revert new and updated rows stay exact', async () => {
+  const c = chain(60, manyKeys)
+  c.finalizedLag = 20
+  const ix = indexer(c, { maxCacheRows: 3 })
+  await ix.start()
+  for (let i = 0; i < 4; i++) c.mine(manyKeys(100 + i))
+  await until(() => at(ix) === BigInt(c.head()))
+  // Replacement blocks touch accounts created in the reverted blocks and brand-new ones.
+  c.reorg(4, [manyKeys(100), manyKeys(500), [], manyKeys(102), manyKeys(700)])
+  await until(() => at(ix) === BigInt(c.head()) && metrics(ix).reorgs > 0)
+  expect(await state(ix)).toEqual(truth(c))
+  c.mine(manyKeys(101))
+  c.mine(manyKeys(500))
+  await until(() => at(ix) === BigInt(c.head()))
+  expect(await state(ix)).toEqual(truth(c))
+})
+
 test('reindex replays cached logs with zero RPC calls', async () => {
   const c = chain(60, every3)
   c.finalizedLag = 0

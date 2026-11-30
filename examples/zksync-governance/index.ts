@@ -35,12 +35,14 @@ export const indexer = createIndexer({
       // (L1-executed batches) lags ~23h, which would put ~13k blocks in the reorg-protected window.
       // N confirmations keeps a small undo window instead.
       finality: { confirmations: Number(env.CONFIRMATIONS ?? 64) },
+      stopAtBlock: env.STOP_AT ? Number(env.STOP_AT) : undefined,
     },
   },
   // Postgres in production (DATABASE_URL), a SQLite file otherwise.
   database: env.DATABASE_URL ?? env.DB ?? 'gov.db',
   databaseSchema: env.DATABASE_SCHEMA,
   version: env.VERSION,
+  maxCacheRows: env.MAX_CACHE_ROWS ? Number(env.MAX_CACHE_ROWS) : undefined,
   schema,
   contracts: {
     Governor: {
