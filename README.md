@@ -51,7 +51,7 @@ const indexer = createIndexer({
 })
 
 indexer.on('Token:DelegateVotesChanged', async ({ event, db, chain }) => {
-  // event.args is typed from the ABI (declare ABIs `as const`); db calls are typed from the schema
+  // event.args is typed from the ABI (declare ABIs `as const`, or use parseAbi); db calls are typed from the schema
   await db.upsert('delegate', { chainId: chain.id, address: event.args.delegate, votes: event.args.newVotes }, { votes: event.args.newVotes })
 })
 
@@ -66,7 +66,7 @@ Consumers read through one view per table (`SELECT * FROM delegate`). Each view 
 
 The schema drives the types end to end. Columns are `t.text()`, `t.hex()` (lowercased `0x…`), `t.bigint()` (uint256-safe), `t.int()`, `t.bool()` and `t.json<T>()`. They are nullable unless marked `.notNull()` or part of the primary key.
 
-- **In handlers:** `db.find/insert/upsert/update/delete` only accept known tables, columns, value types and primary-key shapes. `insert` requires every NOT NULL column. `event.args` is typed from the ABI, and `client.readContract` is typed from the ABI and function name.
+- **In handlers:** `indexer.on('Contract:Event')` only accepts events in that contract's ABI, and `event.args` and `event.name` are typed from it. ABIs must have literal types (`as const` or `parseAbi`); one typed as `Abi` or `any` is a compile error. `db.find/insert/upsert/update/delete` only accept known tables, columns, value types and full primary keys. `insert` requires every NOT NULL column, unknown columns are rejected (including in `upsert`/`update` callbacks), and primary-key columns can't be patched. A factory's `parameter` must name an input of its event. `client.readContract` is typed from the ABI and function name.
 - **In the same process:** `indexer.db` is a `Kysely<Database<typeof schema>>` over the views.
 - **From another Bun process:** `createReader(schema, { database, databaseSchema })`.
 - **From Node, Next.js or any Kysely dialect:** import the schema and add the plugin:

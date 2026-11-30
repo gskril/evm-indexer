@@ -7,7 +7,6 @@
  *   DATABASE_URL=postgres://... (production)
  */
 import { type Tokens, marked } from 'marked'
-import type { AbiEvent } from 'viem'
 import { keccak256, toHex, zeroAddress } from 'viem'
 
 import {
@@ -56,7 +55,7 @@ export const indexer = createIndexer({
       chain: 'zksync',
       abi: ZkCappedMinterV2.abi,
       startBlock: back ?? ZkCappedMinterV2Factory.startBlock,
-      factory: { address: ZkCappedMinterV2Factory.address, event: ZkCappedMinterV2Factory.abi[1] as AbiEvent, parameter: 'minterAddress' },
+      factory: { address: ZkCappedMinterV2Factory.address, event: ZkCappedMinterV2Factory.abi[1], parameter: 'minterAddress' },
     },
   },
 })

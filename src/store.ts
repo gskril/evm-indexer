@@ -89,6 +89,13 @@ const LOG_KINDS: ColumnKind[] = ['int', 'int', 'int', 'text', 'int', 'text', 'te
 
 type Dirty = { kind: 'insert' | 'upsert' | 'delete'; row: Record<string, unknown> }
 type AnyRow = Record<string, unknown>
+/**
+ * A patch returned from a callback, with unknown columns rejected (TS doesn't excess-check
+ * callback returns). Columns of the row are allowed, so `{ ...existing, votes }` works (primary-key
+ * values are overwritten by the key). Computed keys (`{ [col]: v }`) widen to an index signature
+ * and are left as is.
+ */
+type Exact<R, P> = string extends keyof R ? R : R & Record<Exclude<keyof R, keyof P>, never>
 type Exec = Kysely<Internal> | Transaction<Internal>
 
 export class Store<S extends Schema = Schema> {
@@ -583,7 +590,7 @@ export class Store<S extends Schema = Schema> {
     this.put(table, k.key, k.pk, null, next, hit === null ? 'upsert' : 'insert')
   }
   /** Insert, or merge `update` (object or fn of the existing row) into the existing row. */
-  async upsert<T extends keyof S & string>(table: T, row: Insert<S[T]>, update?: Patch<S[T]> | ((existing: Row<S[T]>) => Patch<S[T]>)): Promise<void> {
+  async upsert<T extends keyof S & string, R extends Patch<S[T]> | Row<S[T]> | Partial<Row<S[T]>>>(table: T, row: Insert<S[T]>, update?: Patch<S[T]> | ((existing: Row<S[T]>) => Exact<R, Row<S[T]>>)): Promise<void> {
     const k = this.keyOf(table, row as AnyRow)
     const prev = await this.load(table, k.key, k.pk)
     let next: AnyRow
@@ -594,7 +601,7 @@ export class Store<S extends Schema = Schema> {
     this.put(table, k.key, k.pk, prev, next, 'upsert')
   }
   /** Update an existing row. Returns false (and does nothing) if it doesn't exist. */
-  async update<T extends keyof S & string>(table: T, key: Key<S[T]>, patch: Patch<S[T]> | ((existing: Row<S[T]>) => Patch<S[T]>)): Promise<boolean> {
+  async update<T extends keyof S & string, R extends Patch<S[T]> | Row<S[T]> | Partial<Row<S[T]>>>(table: T, key: Key<S[T]>, patch: Patch<S[T]> | ((existing: Row<S[T]>) => Exact<R, Row<S[T]>>)): Promise<boolean> {
     const k = this.keyOf(table, key as AnyRow)
     const prev = await this.load(table, k.key, k.pk)
     if (!prev) return false
