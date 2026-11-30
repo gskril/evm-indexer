@@ -736,8 +736,13 @@ class ChainSync {
 
   private async backfill(from: bigint, to: bigint) {
     const t0 = Date.now()
-    const total = Number(to - from + 1n)
-    this.log(`backfill ${from} -> ${to} (${total} blocks)`)
+    const logs0 = this.metrics.logs
+    // Progress spans the whole range from the earliest start block, so a resumed run doesn't restart at 0%.
+    const start = this.setupBlock + 1n
+    const total = Number(to - start + 1n)
+    const pct = (b: bigint) => `${((Number(b - start + 1n) / total) * 100).toFixed(1)}%`
+    if (from > start) this.log(`resuming backfill at block ${from} (${pct(from - 1n)} of ${start} -> ${to} already indexed), ${to - from + 1n} blocks left`)
+    else this.log(`backfill ${from} -> ${to} (${total} blocks)`)
     type Chunk = { from: bigint; to: bigint; logs: RawLog[]; fetched: { addresses: string[]; topics: string[] } }
     type Item = { p: Promise<Chunk>; done?: Chunk; until: bigint }
     const queue: Item[] = []
@@ -774,8 +779,9 @@ class ChainSync {
       await this.applyRange(chunk.to, logs, [])
       if (Date.now() - lastLog > 5_000 || chunk.to === to) {
         lastLog = Date.now()
-        const done = Number(chunk.to - from + 1n)
-        this.log(`backfill ${((done / total) * 100).toFixed(1)}% block ${chunk.to} range~${this.rangeEstimate} logs=${this.metrics.logs} rpc=${this.totalRequests()} ${((Date.now() - t0) / 1000).toFixed(1)}s`)
+        const secs = (Date.now() - t0) / 1000
+        const logs = this.metrics.logs - logs0
+        this.log(`backfill ${pct(chunk.to)} block ${chunk.to} (${to - chunk.to} left) range~${this.rangeEstimate} logs=${logs} (${Math.round(logs / Math.max(secs, 1))}/s) rpc=${this.totalRequests()} ${secs.toFixed(1)}s`)
       }
     }
   }
