@@ -538,7 +538,7 @@ export class Store<S extends Schema = Schema> {
         : t === 'hex' ? String(v).toLowerCase()
         : t === 'int' ? Number(v)
         // Drivers bind lone surrogates as U+FFFD; normalize so keys match what's stored.
-        : t === 'text' ? wellFormed(String(v))
+        : t === 'text' && typeof v === 'string' ? wellFormed(v)
         : v
     }
     return out
@@ -583,7 +583,10 @@ export class Store<S extends Schema = Schema> {
     }
     const enc = this.enc(table, pk)
     const where = sql.join(Object.entries(enc).map(([c, v]) => sql`${sql.ref(c)} = ${v}`), sql` AND `)
+    const gen = this.keyFilterGen.get(table) ?? 0
     const r = (await sql<AnyRow>`SELECT * FROM ${this.tableRef(table)} WHERE ${where}`.execute(this.base)).rows[0]
+    // A truncate or revert ran meanwhile: the result may be stale, so look again.
+    if ((this.keyFilterGen.get(table) ?? 0) !== gen) return this.load(table, key, pk)
     const row = r ? (this.decode(table, r) as AnyRow) : null
     this.setCached(table, key, row)
     return row
