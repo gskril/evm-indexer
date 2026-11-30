@@ -111,7 +111,7 @@ type EventNames<A extends Abi> = Extract<A[number], { type: 'event' }>['name']
 export type EventKey<C> = { [N in keyof C & string]: C[N] extends { abi: infer A extends Abi } ? `${N}:${EventNames<A>}` : never }[keyof C & string]
 type AbiOf<C, K> = K extends `${infer N}:${string}` ? (N extends keyof C ? (C[N] extends { abi: infer A extends Abi } ? A : Abi) : Abi) : Abi
 type EventOf<K> = K extends `${string}:${infer E}` ? E : string
-/** Decoded event args; `Record<string, any>` when the ABI isn't `as const`. */
+/** Decoded event args. `createIndexer` rejects ABIs without literal types, so the `Record<string, any>` branch is only for the untyped defaults. */
 export type EventArgs<A extends Abi, E extends string> = Abi extends A ? Record<string, any> : GetEventArgs<A, E, { EnableUnion: false; IndexedOnly: false; Required: true }>
 
 export type IndexedEvent<Args = Record<string, any>, Name extends string = string> = {
@@ -1285,7 +1285,14 @@ function toLogRow(l: RawLog): LogRow {
   return { block: BigInt(l.blockNumber), logIndex: Number(l.logIndex), blockHash: l.blockHash, ts: BigInt(l.blockTimestamp!), txHash: l.transactionHash, address: l.address.toLowerCase(), topics: l.topics, data: l.data }
 }
 
-export function createIndexer<const S extends Schema, const Ch extends Record<string, ChainConfig>, const C extends Record<string, ContractConfig<Abi, Extract<keyof Ch, string>>>>(config: IndexerConfig<S, C, Ch>) {
+/** Rejects ABIs typed as `Abi`/`any`: without literal types, event names and args can't be checked. */
+type RequireConstAbis<C> = {
+  [N in keyof C]: C[N] extends { abi: infer A extends Abi } ? (string extends EventNames<A> ? { abi: 'declare this ABI `as const` (or build it with parseAbi) so handlers are typed' } : unknown) : unknown
+}
+
+export function createIndexer<const S extends Schema, const Ch extends Record<string, ChainConfig>, const C extends Record<string, ContractConfig<Abi, Extract<keyof Ch, string>>>>(
+  config: IndexerConfig<S, C, Ch> & { contracts: RequireConstAbis<C> },
+) {
   return new Indexer<S, C, Ch>(config)
 }
 export { redact }
