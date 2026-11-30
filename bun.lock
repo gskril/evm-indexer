@@ -5,11 +5,11 @@
     "": {
       "name": "evm-indexer-t3",
       "dependencies": {
+        "bun-types": "^1.2.8",
         "kysely": "^0.29.9",
         "typescript": "5.9.3",
       },
       "devDependencies": {
-        "bun-types": "^1.2.8",
         "marked": "^17",
         "viem": "^2.41.2",
       },

@@ -38,6 +38,10 @@ export class MockChain {
   arbitrumSystemTx = false
   /** When true, ws accepts connections but never sends heads (to test the stale watchdog). */
   wsSilent = false
+  /** Reject ranged eth_getLogs returning more logs than this, like zkSync's public RPC (suggests a smaller range). */
+  maxLogs = Infinity
+  /** Reject ranged eth_getLogs spanning more blocks than this, like a provider's block-range limit. */
+  maxRange = Infinity
 
   constructor(n: number, logsAt: (i: number) => MockLog[] = () => [], readonly chainId = 31337) {
     for (let i = 0; i <= n; i++) this.push(logsAt(i), 'a')
@@ -120,7 +124,16 @@ export class MockChain {
         const logs = bs.flatMap((b) => this.rawLogs(b))
         // Preflight asks for unfiltered logs of a block; return a stub so the tx is found.
         if (!addrs) return bs.map((b) => ({ transactionHash: keccak256(toHex(`tx${b.hash}`)) }))
-        return logs.filter((l) => addrs.includes(l.address))
+        const from = Number(f.fromBlock)
+        if (!f.blockHash && Number(f.toBlock) - from + 1 > this.maxRange) {
+          throw { code: -32602, message: `eth_getLogs is limited to a ${this.maxRange} block range` }
+        }
+        const out = logs.filter((l) => addrs.includes(l.address))
+        if (!f.blockHash && out.length > this.maxLogs) {
+          const end = Number(out[this.maxLogs - 1]!.blockNumber)
+          throw { code: -32602, message: `Query returned more than ${this.maxLogs} results. Try with this block range [${toHex(from)}, ${toHex(Math.max(from, end - 1))}].` }
+        }
+        return out
       }
       case 'eth_call': return encodeAbiParameters([{ type: 'uint256' }], [BigInt(this.head())])
       default: throw { code: -32601, message: `method ${method} not supported` }

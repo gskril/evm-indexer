@@ -3,7 +3,6 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "main": "src/index.ts",
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "prepare": "tsc -p tsconfig.build.json",
@@ -14,16 +13,20 @@
     "viem": "^2.40.0"
   },
   "devDependencies": {
-    "bun-types": "^1.2.8",
     "marked": "^17",
     "viem": "^2.41.2"
   },
   "dependencies": {
     "kysely": "^0.29.9",
-    "typescript": "5.9.3"
+    "typescript": "5.9.3",
+    "bun-types": "^1.2.8"
   },
   "exports": {
-    ".": "./src/index.ts",
+    ".": {
+      "bun": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
     "./schema": {
       "bun": "./src/schema.ts",
       "types": "./dist/schema.d.ts",

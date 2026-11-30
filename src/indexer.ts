@@ -489,16 +489,29 @@ class ChainSync {
         const m = /\[(0x[0-9a-f]+),\s*(0x[0-9a-f]+)\]/i.exec(e.message)
         const span = to - from + 1n
         let size = m ? BigInt(m[2]!) - BigInt(m[1]!) + 1n : span / 2n
-        if (m && /block range/i.test(e.message)) {
-          const cap = /up to a ([\d,]+) block range/i.exec(e.message)
+        // A fixed block-range limit caps every later request. A too-many-results error only says this
+        // range was dense (zkSync: "Query returned more than 10000 results. Try with this block range
+        // [..]"; Alchemy: "Log response size exceeded ..."), so the estimate shrinks here and regrows.
+        const tooManyResults = /more than [\d,]+ results|response size|too many (logs|results)|result(s)? (limit|exceeded)|logs? limit/i.test(e.message)
+        const cap = /(?:up to|limited to|maximum(?: of)?|max(?:imum)?(?: allowed)?:?)\s*(?:a\s+)?([\d,]+)\s*(?:-\s*)?blocks?(?: range)?/i.exec(e.message)
+        if (!tooManyResults && (cap || (m && /block range/i.test(e.message)))) {
           this.rangeCap = cap ? Number(cap[1]!.replace(/,/g, '')) : Number(size)
           this.log(`provider caps eth_getLogs at ${this.rangeCap} blocks`)
+          if (!m) size = BigInt(this.rangeCap)
         }
         if (size <= 0n || size >= span) size = span / 2n
         this.rangeEstimate = Math.max(1, Number(size))
-        const mid = from + size - 1n
-        out.push(...(await this.getLogs(from, mid, addresses.slice(i, i + 500), topics)))
-        out.push(...(await this.getLogs(mid + 1n, to, addresses.slice(i, i + 500), topics)))
+        const batch = addresses.slice(i, i + 500)
+        if (span > BigInt(this.rangeCap)) {
+          // Known block-range limit: request the whole span in pieces that fit it.
+          const cap = BigInt(this.rangeCap)
+          for (let f = from; f <= to; f += cap) out.push(...(await this.getLogs(f, f + cap - 1n > to ? to : f + cap - 1n, batch, topics)))
+        } else {
+          // Too many results (or unknown): fetch the suggested piece, then the rest, which may be sparser.
+          const mid = from + size - 1n
+          out.push(...(await this.getLogs(from, mid, batch, topics)))
+          out.push(...(await this.getLogs(mid + 1n, to, batch, topics)))
+        }
       }
     }
     return out

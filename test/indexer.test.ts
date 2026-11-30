@@ -668,3 +668,27 @@ test('typed reader: between and nested predicates on bigint columns', async () =
   const nested = await ix.db.selectFrom('other').select('id').where('id', 'in', (qb) => qb.selectFrom('item').select('id').where('amount', '>', 6n * 10n ** 20n)).orderBy('id').execute()
   expect(nested.length).toBe(2)
 })
+
+test('a too-many-results error shrinks the range only for that stretch; a block-range limit caps it', async () => {
+  // Dense logs in blocks 1..40, then sparse.
+  const c = chain(380, (i) => (i <= 40 || i % 50 === 0 ? [{ who: A, amount: BigInt(i) }] : []))
+  c.maxLogs = 10
+  c.finalizedLag = 0
+  const ix = indexer(c, { tipDistance: 1000, stopAtBlock: 380, initialBlockRange: 20 })
+  await ix.start()
+  expect((await state(ix)).totals).toEqual(truth(c).totals)
+  const spans = rangedLogFetches(c, 0).map((f) => Number(f.toBlock) - Number(f.fromBlock) + 1)
+  // After the dense stretch the range grows back past the ~10-block windows it needed there.
+  expect(Math.max(...spans.slice(-3))).toBeGreaterThan(40)
+  expect(spans.length).toBeLessThan(30) // stuck at ~9 blocks it would take ~45
+
+  const c2 = chain(380, (i) => (i % 7 === 0 ? [{ who: A, amount: BigInt(i) }] : []))
+  c2.maxRange = 25
+  c2.finalizedLag = 0
+  const ix2 = indexer(c2, { tipDistance: 1000, stopAtBlock: 380 })
+  await ix2.start()
+  expect((await state(ix2)).totals).toEqual(truth(c2).totals)
+  // Once the limit is known, no request exceeds it: only the first (concurrent) round can.
+  const oversized = rangedLogFetches(c2, 0).filter((f) => Number(f.toBlock) - Number(f.fromBlock) + 1 > 25)
+  expect(oversized.length).toBeLessThanOrEqual(4)
+})
