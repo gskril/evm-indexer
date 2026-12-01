@@ -114,7 +114,7 @@ export type IndexerConfig<S extends Schema = Schema, C = Record<string, Contract
   pool?: PgPoolOptions
   /** Row cache size before eviction. Default 250k rows. */
   maxCacheRows?: number
-  /** Row-cache misses on a non-empty table before its key filter is built by a full key scan. Default 1000. */
+  /** Row-cache misses on a table without a key filter before one is built by a full key scan (tables empty at startup get one right away). Default 1000. */
   keyFilterAfterMisses?: number
   log?: (msg: string) => void
 }

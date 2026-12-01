@@ -95,6 +95,29 @@ test('a resumed store reads few keys without scanning the table, then builds the
   await s.close()
 })
 
+test('keys written before a deferred filter build (committed, dirty, or during the scan) are kept', async () => {
+  const d = db()
+  let s = await open(d)
+  await unit(s, async () => {
+    for (let i = 0; i < 30; i++) await s.insert('acct', { id: hex(i), v: 1n })
+  })
+  await s.close()
+  s = await open(d, 0, 5) // maxCacheRows 0: every commit evicts, so committed keys live only in the DB
+  expect(await s.find('acct', { id: hex(100) })).toBeUndefined()
+  expect(await s.find('acct', { id: hex(101) })).toBeUndefined()
+  await unit(s, () => s.insert('acct', { id: hex(200), v: 2n })) // committed before the build
+  s.begin(1, 1_000_000n)
+  await s.upsert('acct', { id: hex(201), v: 3n }) // dirty when the build starts
+  expect(await s.find('acct', { id: hex(102) })).toBeUndefined()
+  const building = s.find('acct', { id: hex(103) }) // 5th miss: starts the scan
+  await s.insert('acct', { id: hex(202), v: 4n }) // written while the scan runs
+  expect(await building).toBeUndefined()
+  await s.commit()
+  expect(((s as any).keyFilters as Map<string, unknown>).has('acct')).toBe(true)
+  for (const [i, v] of [[200, 2n], [201, 3n], [202, 4n], [7, 1n]] as const) expect((await s.find('acct', { id: hex(i) }))?.v).toBe(v)
+  await s.close()
+})
+
 test('text keys with lone surrogates match the stored (U+FFFD) value', async () => {
   const d = db()
   let s = await open(d)
