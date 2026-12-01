@@ -65,6 +65,12 @@ export type StoreOptions = {
   leaseMs?: number
   /** Evict the row cache after a flush when it holds more rows than this. Default 250k. */
   maxCacheRows?: number
+  /**
+   * Build a non-empty table's key filter only after this many lookups missed the row cache (default
+   * 1000). Building scans every primary key, so a process resuming near the head, which looks up a
+   * few keys a minute, never reads whole tables (and never fills the database's page cache with them).
+   */
+  keyFilterAfterMisses?: number
   /** Postgres pool settings (see PgPoolOptions). */
   pool?: PgPoolOptions
   log?: (msg: string) => void
@@ -138,6 +144,9 @@ export class Store<S extends Schema = Schema> {
    */
   private keyFilters = new Map<string, KeyFilter>()
   private keyFilterBuilds = new Map<string, Promise<KeyFilter>>()
+  /** Cache misses per table that went to the database while it had no key filter. */
+  private keyFilterMisses = new Map<string, number>()
+  private keyFilterAfterMisses: number
   /** Bumped when a table's filter is invalidated, so a build that was in flight is discarded. */
   private keyFilterGen = new Map<string, number>()
   /** Keys written while a table's filter is being built; merged in when it's installed. */
@@ -160,6 +169,7 @@ export class Store<S extends Schema = Schema> {
     this.id = id
     this.leaseMs = opts.leaseMs ?? 30_000
     this.maxCacheRows = opts.maxCacheRows ?? 250_000
+    this.keyFilterAfterMisses = opts.keyFilterAfterMisses ?? 1000
     this.log = opts.log ?? (() => {})
     for (const [name, def] of Object.entries(schema)) {
       this.pkCols[name] = def.primaryKey
@@ -597,6 +607,8 @@ export class Store<S extends Schema = Schema> {
     this.keyFilters.delete(table)
     this.keyFilterBuilds.delete(table)
     this.keyFilterPending.delete(table)
+    // A reorg in live mode shouldn't trigger a full key scan; wait for misses to pile up again.
+    this.keyFilterMisses.delete(table)
     this.keyFilterGen.set(table, (this.keyFilterGen.get(table) ?? 0) + 1)
   }
   /**
@@ -606,13 +618,16 @@ export class Store<S extends Schema = Schema> {
   filterable(table: string) {
     return this.pkCols[table]!.every((c) => ['hex', 'text', 'int', 'bigint'].includes(this.kinds[table]![c]!))
   }
-  /** The table's key filter, built on first use by scanning its primary keys in pages. */
+  /** The table's key filter, built by scanning its primary keys in pages once lookups miss often enough. */
   private keyFilter(table: string): KeyFilter | Promise<KeyFilter> | undefined {
     if (!this.filterable(table)) return undefined
     const f = this.keyFilters.get(table)
     if (f) return f
     let p = this.keyFilterBuilds.get(table)
     if (!p) {
+      const misses = (this.keyFilterMisses.get(table) ?? 0) + 1
+      this.keyFilterMisses.set(table, misses)
+      if (misses < this.keyFilterAfterMisses) return undefined
       const gen = this.keyFilterGen.get(table) ?? 0
       p = this.buildKeyFilter(table, gen)
       p.catch(() => {
