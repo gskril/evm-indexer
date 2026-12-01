@@ -27,7 +27,7 @@ const schema = {
   acct: table({ id: t.hex().primaryKey(), v: t.bigint().notNull() }),
   named: table({ name: t.text().primaryKey(), v: t.int().notNull() }),
 }
-const open = (d: ReturnType<typeof db>, maxCacheRows = 0) => Store.open(d.database, schema, { buildHash: 'b1', pgSchema: d.pgSchema, maxCacheRows, log: () => {} })
+const open = (d: ReturnType<typeof db>, maxCacheRows = 0, keyFilterAfterMisses = 0) => Store.open(d.database, schema, { buildHash: 'b1', pgSchema: d.pgSchema, maxCacheRows, keyFilterAfterMisses, log: () => {} })
 const hex = (i: number) => `0x${i.toString(16).padStart(40, '0')}` as const
 
 async function unit(s: Store<typeof schema>, fn: () => Promise<void>) {
@@ -71,6 +71,27 @@ test('a key filter rules out absent rows and keeps present ones', async () => {
   s = await open(d)
   for (let i = 0; i < 100; i++) expect((await s.find('acct', { id: hex(i) }))?.v).toBe(BigInt(i))
   for (let i = 100; i < 200; i++) expect(await s.find('acct', { id: hex(i) })).toBeUndefined()
+  await s.close()
+})
+
+test('a resumed store reads few keys without scanning the table, then builds the filter after enough misses', async () => {
+  const d = db()
+  let s = await open(d)
+  await unit(s, async () => {
+    for (let i = 0; i < 50; i++) await s.insert('acct', { id: hex(i), v: BigInt(i) })
+  })
+  await s.close()
+  s = await open(d, 0, 5)
+  const filters = (s as any).keyFilters as Map<string, unknown>
+  for (let i = 0; i < 4; i++) expect((await s.find('acct', { id: hex(i) }))?.v).toBe(BigInt(i))
+  expect(await s.find('acct', { id: hex(999) })).toBeUndefined() // 5th miss: builds the filter
+  expect(filters.has('acct')).toBe(true)
+  expect(await s.find('acct', { id: hex(1000) })).toBeUndefined()
+  expect((await s.find('acct', { id: hex(49) }))?.v).toBe(49n)
+  await s.close()
+  s = await open(d, 0, 1000)
+  for (let i = 0; i < 20; i++) await s.find('acct', { id: hex(i + 500) })
+  expect(((s as any).keyFilters as Map<string, unknown>).has('acct')).toBe(false)
   await s.close()
 })
 

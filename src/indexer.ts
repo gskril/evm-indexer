@@ -114,6 +114,8 @@ export type IndexerConfig<S extends Schema = Schema, C = Record<string, Contract
   pool?: PgPoolOptions
   /** Row cache size before eviction. Default 250k rows. */
   maxCacheRows?: number
+  /** Row-cache misses on a non-empty table before its key filter is built by a full key scan. Default 1000. */
+  keyFilterAfterMisses?: number
   log?: (msg: string) => void
 }
 
@@ -1265,7 +1267,7 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
 
   private async run() {
     this._buildId ??= this.fingerprint().slice(2, 12)
-    this._store ??= await Store.open(this.cfg.database, this.cfg.schema, { buildHash: this._buildId, pgSchema: this.cfg.databaseSchema, leaseMs: this.cfg.leaseMs, maxCacheRows: this.cfg.maxCacheRows, pool: this.cfg.pool, log: this.log })
+    this._store ??= await Store.open(this.cfg.database, this.cfg.schema, { buildHash: this._buildId, pgSchema: this.cfg.databaseSchema, leaseMs: this.cfg.leaseMs, maxCacheRows: this.cfg.maxCacheRows, keyFilterAfterMisses: this.cfg.keyFilterAfterMisses, pool: this.cfg.pool, log: this.log })
     this.log(`database: ${describeDatabase(this.cfg.database, this.cfg.databaseSchema)}`)
     const prevLive = this.store.liveBuild
     const inst = this.store.id !== this.buildId ? ` as instance ${this.store.id} (another process holds ${this.buildId})` : ''

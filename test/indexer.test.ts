@@ -226,7 +226,7 @@ test('tiny row cache: resuming onto existing tables builds the key filter and st
   await first.start()
   await first.close()
   // A new process: tables are not empty, so the filter is built by scanning their keys.
-  const second = indexer(c, { ...db, stopAtBlock: 120, initialBlockRange: 7, maxCacheRows: 5 })
+  const second = indexer(c, { ...db, stopAtBlock: 120, initialBlockRange: 7, maxCacheRows: 5, keyFilterAfterMisses: 0 })
   await second.start()
   expect(await viewState(second)).toEqual(truth(c))
   // And a rebuild with eviction after every chunk gives the same result.
