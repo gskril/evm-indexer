@@ -175,8 +175,8 @@ class BunPgConnection implements DatabaseConnection {
 
 class BunPgDriver implements Driver {
   readonly pool: SQL
-  constructor(url: string, max: number) {
-    this.pool = new SQL({ url, max })
+  constructor(url: string, opts: PgPoolOptions) {
+    this.pool = new SQL({ url, max: opts.max ?? 10, idleTimeout: opts.idleTimeout ?? 300, maxLifetime: opts.maxLifetime ?? 3600 })
   }
   async init() {}
   // Plain queries share the pool; a transaction reserves one connection until it ends.
@@ -188,10 +188,19 @@ class BunPgDriver implements Driver {
   async destroy() { await this.pool.close() }
 }
 
+/**
+ * Pool settings. Connections are recycled so the server processes behind them can't accumulate
+ * memory (cached query plans, catalog caches) over months of uptime: an idle connection closes
+ * after `idleTimeout` seconds and every connection is replaced after `maxLifetime` seconds (a busy
+ * one finishes its transaction first). The library keeps no per-session state, so this is safe.
+ */
+export type PgPoolOptions = { max?: number; idleTimeout?: number; maxLifetime?: number }
+
 export class BunPostgresDialect implements Dialect {
-  constructor(private url: string, private opts: { max?: number } = {}) {}
+  /** Defaults: `max` 10, `idleTimeout` 300 s, `maxLifetime` 3600 s (0 disables either). */
+  constructor(private url: string, private opts: PgPoolOptions = {}) {}
   createAdapter() { return new PostgresAdapter() }
-  createDriver() { return new BunPgDriver(this.url, this.opts.max ?? 10) }
+  createDriver() { return new BunPgDriver(this.url, this.opts) }
   createIntrospector(db: Kysely<any>) { return new PostgresIntrospector(db) }
   createQueryCompiler() { return new PostgresQueryCompiler() }
 }

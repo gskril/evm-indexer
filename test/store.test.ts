@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from 'bun:test'
+import { afterAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -83,4 +83,29 @@ test('text keys with lone surrogates match the stored (U+FFFD) value', async () 
   await unit(s, () => s.upsert('named', { name: 'x\uD800y', v: 1 }, (r) => ({ v: r.v + 1 })))
   expect((await s.find('named', { name: 'x\uFFFDy' }))?.v).toBe(10)
   await s.close()
+})
+
+describe.skipIf(!PG)('postgres pool', () => {
+  test('recycles connections (idleTimeout, maxLifetime) and keeps serving queries', async () => {
+    const { Kysely, sql: ksql } = await import('kysely')
+    const { BunPostgresDialect } = await import('../src/dialects.ts')
+    const db = new Kysely<any>({ dialect: new BunPostgresDialect(PG!, { max: 2, idleTimeout: 1, maxLifetime: 2 }) })
+    const pid = async () => (await ksql<{ pid: number }>`SELECT pg_backend_pid() AS pid`.execute(db)).rows[0]!.pid
+    const first = await pid()
+    // A transaction that outlives maxLifetime still commits on its connection.
+    const txPid = await db.transaction().execute(async (t) => {
+      const a = (await ksql<{ pid: number }>`SELECT pg_backend_pid() AS pid`.execute(t)).rows[0]!.pid
+      await Bun.sleep(2500)
+      expect((await ksql<{ pid: number }>`SELECT pg_backend_pid() AS pid`.execute(t)).rows[0]!.pid).toBe(a)
+      return a
+    })
+    await Bun.sleep(1500)
+    expect(await pid()).not.toBe(first)
+    // Both earlier backends are gone server-side (retired by maxLifetime / idleTimeout), checked from a separate client.
+    const probe = new SQL(PG!)
+    const alive = await probe`SELECT pid FROM pg_stat_activity WHERE pid IN (${first}, ${txPid})`
+    expect(alive.length).toBe(0)
+    await probe.close()
+    await db.destroy()
+  }, 15_000)
 })
