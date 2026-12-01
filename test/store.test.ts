@@ -93,13 +93,19 @@ describe.skipIf(!PG)('postgres pool', () => {
     const pid = async () => (await ksql<{ pid: number }>`SELECT pg_backend_pid() AS pid`.execute(db)).rows[0]!.pid
     const first = await pid()
     // A transaction that outlives maxLifetime still commits on its connection.
-    await db.transaction().execute(async (t) => {
+    const txPid = await db.transaction().execute(async (t) => {
       const a = (await ksql<{ pid: number }>`SELECT pg_backend_pid() AS pid`.execute(t)).rows[0]!.pid
       await Bun.sleep(2500)
       expect((await ksql<{ pid: number }>`SELECT pg_backend_pid() AS pid`.execute(t)).rows[0]!.pid).toBe(a)
+      return a
     })
     await Bun.sleep(1500)
     expect(await pid()).not.toBe(first)
+    // Both earlier backends are gone server-side (retired by maxLifetime / idleTimeout), checked from a separate client.
+    const probe = new SQL(PG!)
+    const alive = await probe`SELECT pid FROM pg_stat_activity WHERE pid IN (${first}, ${txPid})`
+    expect(alive.length).toBe(0)
+    await probe.close()
     await db.destroy()
   }, 15_000)
 })

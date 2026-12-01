@@ -32,7 +32,7 @@ import {
 } from 'viem'
 
 import { bloomMayMatch } from './bloom.ts'
-import { Mutex, isPostgresUrl } from './dialects.ts'
+import { Mutex, isPostgresUrl, type PgPoolOptions } from './dialects.ts'
 import { preflight, redact } from './preflight.ts'
 import { HeadWatcher, HttpRpc, type RawHeader, RpcError, hex, sleep } from './rpc.ts'
 import type { Database, Schema } from './schema.ts'
@@ -110,6 +110,8 @@ export type IndexerConfig<S extends Schema = Schema, C = Record<string, Contract
   readiness?: { maxLagBlocks?: number; maxHeadAgeMs?: number }
   /** A process whose heartbeat is older than this no longer holds its tables. Default 30s. */
   leaseMs?: number
+  /** Postgres pool settings. Default: 10 connections, closed after 300 s idle, replaced every 3600 s. */
+  pool?: PgPoolOptions
   /** Row cache size before eviction. Default 250k rows. */
   maxCacheRows?: number
   log?: (msg: string) => void
@@ -1263,7 +1265,7 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
 
   private async run() {
     this._buildId ??= this.fingerprint().slice(2, 12)
-    this._store ??= await Store.open(this.cfg.database, this.cfg.schema, { buildHash: this._buildId, pgSchema: this.cfg.databaseSchema, leaseMs: this.cfg.leaseMs, maxCacheRows: this.cfg.maxCacheRows, log: this.log })
+    this._store ??= await Store.open(this.cfg.database, this.cfg.schema, { buildHash: this._buildId, pgSchema: this.cfg.databaseSchema, leaseMs: this.cfg.leaseMs, maxCacheRows: this.cfg.maxCacheRows, pool: this.cfg.pool, log: this.log })
     this.log(`database: ${describeDatabase(this.cfg.database, this.cfg.databaseSchema)}`)
     const prevLive = this.store.liveBuild
     const inst = this.store.id !== this.buildId ? ` as instance ${this.store.id} (another process holds ${this.buildId})` : ''

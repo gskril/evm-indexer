@@ -34,7 +34,7 @@
  */
 import { type ColumnType, CompiledQuery, type Generated, Kysely, type RawBuilder, type Transaction, sql } from 'kysely'
 
-import { BunPostgresDialect, BunSqliteDialect, isPostgresUrl } from './dialects.ts'
+import { BunPostgresDialect, BunSqliteDialect, isPostgresUrl, type PgPoolOptions } from './dialects.ts'
 import { KeyFilter } from './keyfilter.ts'
 import {
   type ColumnKind,
@@ -65,6 +65,8 @@ export type StoreOptions = {
   leaseMs?: number
   /** Evict the row cache after a flush when it holds more rows than this. Default 250k. */
   maxCacheRows?: number
+  /** Postgres pool settings (see PgPoolOptions). */
+  pool?: PgPoolOptions
   log?: (msg: string) => void
 }
 
@@ -177,7 +179,7 @@ export class Store<S extends Schema = Schema> {
     const pgSchema = opts.pgSchema ?? 'public'
     if (!IDENT.test(pgSchema)) throw new Error(`invalid schema name ${pgSchema}`)
     const pg = isPostgresUrl(database)
-    const base = new Kysely<any>({ dialect: pg ? new BunPostgresDialect(database) : new BunSqliteDialect(database) })
+    const base = new Kysely<any>({ dialect: pg ? new BunPostgresDialect(database, opts.pool) : new BunSqliteDialect(database) })
     const leaseMs = opts.leaseMs ?? 30_000
     const now = Date.now()
     let store!: Store<S>
