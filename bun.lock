@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "evm-indexer-t3",
+      "name": "@gregskril/evm-indexer",
       "dependencies": {
         "bun-types": "^1.2.8",
         "kysely": "^0.29.9",
@@ -11,6 +11,7 @@
       },
       "devDependencies": {
         "marked": "^17",
+        "pkg-pr-new": "0.0.95",
         "viem": "^2.41.2",
       },
       "peerDependencies": {
@@ -48,6 +49,8 @@
     "marked": ["marked@17.0.6", "", { "bin": { "marked": "bin/marked.js" } }, "sha512-gB0gkNafnonOw0obSTEGZTT86IuhILt2Wfx0mWH/1Au83kybTayroZ/V6nS25mN7u8ASy+5fMhgB3XPNrOZdmA=="],
 
     "ox": ["ox@0.14.67", "", { "dependencies": { "@adraffy/ens-normalize": "^1.11.0", "@noble/ciphers": "^1.3.0", "@noble/curves": "1.9.1", "@noble/hashes": "^1.8.0", "@scure/bip32": "^1.7.0", "@scure/bip39": "^1.6.0", "abitype": "^1.2.3", "eventemitter3": "5.0.1" }, "peerDependencies": { "typescript": ">=5.4.0" }, "optionalPeers": ["typescript"] }, "sha512-6v6UlwgsmiyTujZp0aVDuN8uIBAtl/QZadBADFRZ2zp1+CM9TqDzd+rPKJ5PYvWPlCvz8JvoO9dTr42+1PhBhA=="],
+
+    "pkg-pr-new": ["pkg-pr-new@0.0.95", "", { "bin": { "pkg-pr-new": "bin/cli.js" } }, "sha512-rpuo5k4FIEHW7A84KBGE4iNTbBxX1+ehtKSKOeRXWuxdIEQCOhSg1X8Wop0Hpn+/YYH1AoKTkHg7RZqsdsZ2zQ=="],
 
     "typescript": ["typescript@5.9.3", "", { "bin": { "tsc": "bin/tsc", "tsserver": "bin/tsserver" } }, "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=="],
 

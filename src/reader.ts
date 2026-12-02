@@ -1,6 +1,6 @@
 /**
  * Typed read access to an indexer database from a separate (Bun) process, e.g. an API.
- * For Node, use any Kysely dialect with `IndexerPlugin` from `evm-indexer-t3/schema`.
+ * For Node, use any Kysely dialect with `IndexerPlugin` from `@gregskril/evm-indexer/schema`.
  */
 import { Kysely } from 'kysely'
 

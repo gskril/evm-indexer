@@ -4,22 +4,22 @@ A small, provider-agnostic EVM event indexer library for Bun. It uses only stand
 
 ## Install
 
-Not published to npm. Install from git, pinned to a commit. A `prepare` script builds the Node entry (`dist/` for `evm-indexer-t3/schema`) in your repo, so no build output is committed here. Package managers don't run a git dependency's scripts unless you allow it:
+Not published to npm. Every commit on `main` and every pull request is built and published to [pkg.pr.new](https://pkg.pr.new) by CI (`.github/workflows/preview.yml`). Install a commit by its URL:
 
-- **npm:** `npm i github:gskril/evm-indexer-t3#<sha>`. Runs `prepare` by default.
-- **Bun:** add `"trustedDependencies": ["evm-indexer-t3"]` to package.json, then `bun add git+ssh://git@github.com/gskril/evm-indexer-t3.git#<sha>`. While the repo is private, use the `git+ssh` form: Bun fetches `github:` specs as unauthenticated tarballs.
-- **pnpm 10:** allow the exact commit in `pnpm-workspace.yaml`, then `pnpm add github:gskril/evm-indexer-t3#<sha>`:
+```sh
+bun add https://pkg.pr.new/gskril/evm-indexer/@gregskril/evm-indexer@<sha>
+# or: npm i https://pkg.pr.new/gskril/evm-indexer/@gregskril/evm-indexer@<sha>
+```
 
-  ```yaml
-  onlyBuiltDependencies:
-    - "evm-indexer-t3@git+https://github.com/gskril/evm-indexer-t3.git#<sha>"
-  ```
+Use the short commit SHA the bot posts on the pull request or commit. A PR number in place of the SHA (`@12`) gives that PR's latest build. The tarball already contains the Node build in `dist/` (for `@gregskril/evm-indexer/schema`), so no install scripts need to run.
 
-The Bun-only indexer (`evm-indexer-t3`) runs from source. `typescript` is a regular dependency because Bun doesn't install a git dependency's devDependencies before its `prepare` runs. Installing with `--ignore-scripts` skips the build, and importing `evm-indexer-t3/schema` from Node then fails.
+pkg.pr.new builds are public even though this repo is private: anyone with the URL can download them. Don't `npm i @gregskril/evm-indexer` by name; it isn't on npm. (`publishConfig` points at a dead registry so an accidental `npm publish` fails.)
+
+The indexer is Bun only and runs from `src/`. The read side (`@gregskril/evm-indexer/schema`) also works from Node.
 
 ```ts
 // schema.ts: no runtime dependencies, so your API can import it for typed queries
-import { t, table } from 'evm-indexer-t3/schema'
+import { t, table } from '@gregskril/evm-indexer/schema'
 
 export const schema = {
   delegate: table(
@@ -32,7 +32,7 @@ export const schema = {
 
 ```ts
 // indexer.ts
-import { createIndexer } from 'evm-indexer-t3'
+import { createIndexer } from '@gregskril/evm-indexer'
 import { schema } from './schema'
 
 const indexer = createIndexer({
@@ -73,7 +73,7 @@ The schema drives the types end to end. Columns are `t.text()`, `t.hex()` (lower
 
   ```ts
   import { Kysely, PostgresDialect } from 'kysely'
-  import { type Database, IndexerPlugin } from 'evm-indexer-t3/schema'
+  import { type Database, IndexerPlugin } from '@gregskril/evm-indexer/schema'
   import { schema } from '../indexer/schema'
 
   const db = new Kysely<Database<typeof schema>>({ dialect: new PostgresDialect({ pool }), plugins: [new IndexerPlugin(schema)] })
@@ -187,7 +187,7 @@ Railway setup for Postgres:
 
 ## Status / known gaps
 
-- Bun only, because the indexer uses `bun:sqlite`, `Bun.SQL` and `Bun.serve`. The read side (`evm-indexer-t3/schema` plus any Kysely dialect) also works in Node.
+- Bun only, because the indexer uses `bun:sqlite`, `Bun.SQL` and `Bun.serve`. The read side (`@gregskril/evm-indexer/schema` plus any Kysely dialect) also works in Node.
 - In SQLite, `bigint` columns are stored as fixed-width text so they sort correctly. In Postgres they're `numeric(78,0)`.
 - A database created by an earlier version of this library is rejected; start from a new database.
 - Table names are limited to 40 characters, so physical names stay within Postgres's 63-byte identifier limit.
