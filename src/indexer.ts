@@ -34,7 +34,7 @@ import {
 import { bloomMayMatch } from './bloom.ts'
 import { Mutex, isPostgresUrl, type PgPoolOptions } from './dialects.ts'
 import { preflight, redact } from './preflight.ts'
-import { HeadWatcher, HttpRpc, type RawHeader, RpcError, hex, sleep } from './rpc.ts'
+import { type HeadProbe, HeadWatcher, HttpRpc, type RawHeader, RpcError, hex, sleep } from './rpc.ts'
 import type { Database, Schema } from './schema.ts'
 import { type Db, LeaseLostError, type LogRow, Store } from './store.ts'
 
@@ -446,16 +446,22 @@ class ChainSync {
     const snap = () => ({ cursor: this.cursor, head: this.lastHead?.number, logs: this.metrics.logs, rpc: this.totalRequests(), reorgs: this.metrics.reorgs })
     const signed = (d: bigint) => (d < 0n ? `${d}` : `+${d}`)
     let prev = snap()
-    this.statusTimer = setInterval(() => {
-      const now = snap()
+    this.statusTimer = setInterval(async () => {
+      const before = prev
+      const now = (prev = snap())
       const mode = this.watcher?.mode ?? 'http'
       const dur = ms % 1000 === 0 ? `${ms / 1000}s` : `${ms}ms`
       const lag = now.head !== undefined && now.head > now.cursor ? now.head - now.cursor : 0n
-      const since = `last ${dur}: ${signed(now.cursor - prev.cursor)} blocks, +${now.logs - prev.logs} logs, +${now.rpc - prev.rpc} rpc, ${now.reorgs - prev.reorgs} reorgs`
-      // Stalled: the head number didn't move and no reorg replaced a block at the same height.
-      if (now.head === undefined || (now.head === prev.head && now.reorgs === prev.reorgs)) this.log(`warning: no new head for ${dur} (${mode}); at block ${now.cursor} · ${since}`)
-      else this.log(`${this.phase} at block ${now.cursor} (lag ${lag}, ${mode}) · ${since}`)
-      prev = now
+      const since = `last ${dur}: ${signed(now.cursor - before.cursor)} blocks, +${now.logs - before.logs} logs, +${now.rpc - before.rpc} rpc, ${now.reorgs - before.reorgs} reorgs`
+      const line = `${this.phase} at block ${now.cursor} (lag ${lag}, ${mode}) · ${since}`
+      // The head number didn't move and no reorg replaced a block at the same height: ask the RPC
+      // whether the chain is just quiet (no warning) or we're missing heads.
+      if (!(now.head === undefined || (now.head === before.head && now.reorgs === before.reorgs))) return this.log(line)
+      const r: HeadProbe = this.watcher ? await this.watcher.probe() : { kind: 'error', message: 'not following the head' }
+      if (!this.statusTimer) return
+      if (r.kind === 'quiet') this.log(`${line} · no new blocks on chain`)
+      else if (r.kind === 'advanced') this.log(`warning: no new head for ${dur} (${mode}) but the rpc has newer blocks; catching up · at block ${now.cursor}`)
+      else this.log(`warning: no new head for ${dur} (${mode}) and the rpc head check failed (${r.message}) · at block ${now.cursor}`)
     }, ms)
     this.statusTimer.unref?.()
   }

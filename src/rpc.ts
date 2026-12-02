@@ -251,6 +251,8 @@ export type RawHeader = {
  * ws url is given) it polls `eth_getBlockByNumber("latest")` over HTTP and
  * keeps trying to restore the websocket in the background.
  */
+export type HeadProbe = { kind: 'advanced' } | { kind: 'quiet' } | { kind: 'error'; message: string }
+
 export class HeadWatcher {
   private ws?: WebSocket
   private pollTimer?: ReturnType<typeof setInterval>
@@ -259,6 +261,8 @@ export class HeadWatcher {
   private wsFailures = 0
   private lastHeadAt = 0
   private staleTimer?: ReturnType<typeof setInterval>
+  private highest = -1n
+  private probing = false
   mode: 'ws' | 'http' = 'http'
   wsMessages = 0
 
@@ -273,14 +277,19 @@ export class HeadWatcher {
     this.opts.log(this.wsUrl ? `following head over websocket ${redact(this.wsUrl)}` : `following head by polling http every ${this.opts.pollingIntervalMs}ms (no ws url)`)
     if (this.wsUrl) this.connect()
     else this.startPolling()
-    // Watchdog: a websocket can silently stop delivering. If no head arrives
-    // for `staleAfterMs`, poll once over HTTP and recycle the socket.
-    this.staleTimer = setInterval(() => {
-      if (this.mode === 'ws' && Date.now() - this.lastHeadAt > this.opts.staleAfterMs) {
-        this.opts.log('websocket stale, recycling')
-        this.pollOnce()
-        this.ws?.close()
+    // Watchdog: a websocket can silently stop delivering. If no head arrives for `staleAfterMs`,
+    // ask the HTTP RPC for its head. Same block: the chain is just quiet (some L2s only make blocks
+    // when there are transactions), so keep the socket. Newer block or a failed check: recycle it.
+    this.staleTimer = setInterval(async () => {
+      if (this.probing || this.mode !== 'ws' || Date.now() - this.lastHeadAt <= this.opts.staleAfterMs) return
+      const r = await this.probe()
+      if (this.stopped || this.mode !== 'ws') return
+      if (r.kind === 'quiet') {
+        this.lastHeadAt = Date.now()
+        return
       }
+      this.opts.log(r.kind === 'error' ? `websocket silent and rpc head check failed (${r.message}), recycling` : 'websocket stale (rpc has newer blocks), recycling')
+      this.ws?.close()
     }, this.opts.staleAfterMs)
   }
 
@@ -290,6 +299,31 @@ export class HeadWatcher {
     clearInterval(this.pollTimer)
     clearInterval(this.staleTimer)
     clearTimeout(this.reconnectTimer)
+  }
+
+  /**
+   * Fetch the head over HTTP and deliver it. 'advanced': newer than any head seen so far;
+   * 'quiet': the chain has made no block since; 'error': the request failed.
+   */
+  async probe(): Promise<HeadProbe> {
+    this.probing = true
+    try {
+      const h = await this.http.request<RawHeader>('eth_getBlockByNumber', ['latest', false])
+      if (!h) return { kind: 'error', message: 'no latest block' }
+      const advanced = BigInt(h.number) > this.highest
+      this.deliver(h)
+      return advanced ? { kind: 'advanced' } : { kind: 'quiet' }
+    } catch (e) {
+      return { kind: 'error', message: (e as Error).message }
+    } finally {
+      this.probing = false
+    }
+  }
+
+  private deliver(h: RawHeader) {
+    const n = BigInt(h.number)
+    if (n > this.highest) this.highest = n
+    this.onHead(h)
   }
 
   private connect() {
@@ -322,7 +356,7 @@ export class HeadWatcher {
       }
       if (d.method === 'eth_subscription' && d.params?.result) {
         this.lastHeadAt = Date.now()
-        this.onHead(d.params.result)
+        this.deliver(d.params.result)
       }
     }
     ws.onerror = () => {}
@@ -346,7 +380,7 @@ export class HeadWatcher {
   private async pollOnce() {
     try {
       const h = await this.http.request<RawHeader>('eth_getBlockByNumber', ['latest', false])
-      if (h) this.onHead(h)
+      if (h) this.deliver(h)
     } catch (e) {
       this.opts.log(`poll failed: ${(e as Error).message}`)
     }

@@ -38,6 +38,8 @@ export class MockChain {
   arbitrumSystemTx = false
   /** When true, ws accepts connections but never sends heads (to test the stale watchdog). */
   wsSilent = false
+  /** When true, every HTTP request fails with 503 (websocket heads still flow unless wsSilent). */
+  rpcDown = false
   /** Reject ranged eth_getLogs returning more logs than this, like zkSync's public RPC (suggests a smaller range). */
   maxLogs = Infinity
   /** Reject ranged eth_getLogs spanning more blocks than this, like a provider's block-range limit. */
@@ -153,6 +155,7 @@ export class MockChain {
       port: 0,
       async fetch(req, server) {
         if (server.upgrade(req, { data: undefined })) return
+        if (self.rpcDown) return new Response('down', { status: 503 })
         const body = await req.json()
         const one = (r: any) => {
           try { return { jsonrpc: '2.0', id: r.id, result: self.handle(r.method, r.params) } }
