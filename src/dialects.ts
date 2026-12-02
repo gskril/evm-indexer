@@ -144,6 +144,17 @@ export function pgArrayLiteral(values: readonly unknown[]): string {
   return `{${items.join(',')}}`
 }
 
+/**
+ * Parameters in a form every Bun version sends the same way. Arrays become array literals
+ * (see above). Bigints become decimal strings: Bun 1.3 binds a bigint as int8, so a uint256
+ * value compared with a numeric column overflowed.
+ */
+function pgParam(p: unknown): unknown {
+  if (Array.isArray(p)) return pgArrayLiteral(p)
+  if (typeof p === 'bigint') return p.toString()
+  return p
+}
+
 class BunPgConnection implements DatabaseConnection {
   private reserved?: Awaited<ReturnType<SQL['reserve']>>
   constructor(private pool: SQL) {}
@@ -151,7 +162,7 @@ class BunPgConnection implements DatabaseConnection {
     return this.reserved ?? this.pool
   }
   async executeQuery<R>(q: CompiledQuery): Promise<QueryResult<R>> {
-    const params = q.parameters.map((p) => (Array.isArray(p) ? pgArrayLiteral(p) : p))
+    const params = q.parameters.map(pgParam)
     const res: any = await this.target.unsafe(q.sql, params as any[])
     const rows = [...res] as R[]
     const affected = res.affectedRows ?? res.count
