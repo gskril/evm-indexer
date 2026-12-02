@@ -1,20 +1,30 @@
 {
-  "name": "evm-indexer-t3",
+  "name": "@gregskril/evm-indexer",
   "version": "0.0.1",
-  "private": true,
+  "description": "Provider-agnostic, reorg-safe EVM event indexer for Bun, with typed Kysely reads",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gskril/evm-indexer.git"
+  },
+  "publishConfig": {
+    "registry": "https://npm.invalid/"
+  },
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "prepare": "tsc -p tsconfig.build.json",
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "preview:publish": "pkg-pr-new publish --no-compact",
+    "prepublishOnly": "echo 'refusing: @gregskril/evm-indexer is never published to npm (installs come from pkg.pr.new)' && exit 1"
   },
   "peerDependencies": {
     "viem": "^2.40.0"
   },
   "devDependencies": {
     "marked": "^17",
-    "viem": "^2.41.2"
+    "viem": "^2.41.2",
+    "pkg-pr-new": "0.0.95"
   },
   "dependencies": {
     "kysely": "^0.29.9",

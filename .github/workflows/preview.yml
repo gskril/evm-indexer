@@ -1,0 +1,23 @@
+name: preview
+# Builds and publishes every commit on main and every pull request to pkg.pr.new
+# (never to npm). Install: https://pkg.pr.new/gskril/evm-indexer/@gregskril/evm-indexer@<sha>
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read # private repo: checkout needs it
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - run: bun run preview:publish
