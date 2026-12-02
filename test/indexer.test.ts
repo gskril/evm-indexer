@@ -151,11 +151,37 @@ test('websocket drop falls back to http polling and keeps indexing', async () =>
 test('silent websocket is detected by the stale watchdog', async () => {
   const c = chain(20)
   c.wsSilent = true
-  const ix = indexer(c, { ws: c.wsUrl, pollingIntervalMs: 30, wsStaleAfterMs: 200 })
+  const logs: string[] = []
+  const ix = indexer(c, { ws: c.wsUrl, pollingIntervalMs: 30, wsStaleAfterMs: 200, log: (m: string) => logs.push(m) })
   await ix.start()
   c.mine([{ who: A, amount: 3n }])
   await until(() => at(ix) === BigInt(c.head()), 3000)
   expect(await state(ix)).toEqual(truth(c))
+  // A block the socket never announces: the watchdog's HTTP check finds it and recycles the socket.
+  c.mine([{ who: A, amount: 4n }])
+  await until(() => logs.some((m) => m.includes('websocket stale (rpc has newer blocks), recycling')), 3000)
+  await until(() => at(ix) === BigInt(c.head()), 3000)
+  expect(await state(ix)).toEqual(truth(c))
+  await ix.close()
+})
+
+test('a dead websocket is recycled even when status-line probes fetch the missed blocks first', async () => {
+  const c = chain(20)
+  c.wsSilent = true
+  const logs: string[] = []
+  // Status probes run far more often than the watchdog, so they always see a new block first.
+  const ix = indexer(c, { ws: c.wsUrl, pollingIntervalMs: 30, wsStaleAfterMs: 400, statusLogIntervalMs: 15, log: (m: string) => logs.push(m) })
+  await ix.start()
+  await until(() => logs.some((m) => m.includes('subscribed to newHeads')), 3000)
+  const mining = setInterval(() => c.mine([{ who: A, amount: 1n }]), 500)
+  try {
+    await until(() => logs.some((m) => m.includes('websocket stale (rpc has newer blocks), recycling')), 7000)
+  } finally {
+    clearInterval(mining)
+  }
+  await until(() => at(ix) === BigInt(c.head()), 3000)
+  expect(await state(ix)).toEqual(truth(c))
+  await ix.close()
 })
 
 test('bloom lets tip skip eth_getLogs for blocks without matches', async () => {
@@ -232,7 +258,7 @@ test('tiny row cache: resuming onto existing tables builds the key filter and st
   // And a rebuild with eviction after every chunk gives the same result.
   await second.reindex()
   expect(await viewState(second)).toEqual(truth(c))
-})
+}, 30_000) // 3.5–8s alone against Postgres; the 5s default timed out under a full run
 
 test('tiny row cache: reorgs that revert new and updated rows stay exact', async () => {
   const c = chain(60, manyKeys)
@@ -262,8 +288,28 @@ test('live status line every interval, and a warning when the head stalls', asyn
   await until(() => !!withLogs(), 3000)
   clearInterval(mining)
   expect(withLogs()).toMatch(/\[local\] (live|catchup) at block \d+ \(lag \d+, (ws|http)\) · last 200ms: \+\d+ blocks, \+\d+ logs, \+\d+ rpc, 0 reorgs/)
-  // No new blocks: the next line says the head is stalled.
-  await until(() => logs.some((m) => m.includes('warning: no new head')), 3000)
+  // No new blocks, and the RPC agrees: the chain is quiet, which is not a warning.
+  await until(() => logs.some((m) => m.endsWith('no new blocks on chain')), 3000)
+  expect(logs.some((m) => m.includes('warning'))).toBe(false)
+  // No new blocks and the RPC can't be reached: that is a warning.
+  c.rpcDown = true
+  await until(() => logs.some((m) => m.includes('warning: no new head') && m.includes('rpc head check failed')), 20_000)
+  c.rpcDown = false
+  await ix.close()
+}, 30_000)
+
+test('a quiet chain over websocket is not mistaken for a dead socket', async () => {
+  const c = chain(20)
+  const logs: string[] = []
+  const ix = indexer(c, { ws: c.wsUrl, pollingIntervalMs: 30, wsStaleAfterMs: 150, log: (m: string) => logs.push(m) })
+  await ix.start()
+  await until(() => logs.some((m) => m.includes('subscribed to newHeads')), 3000)
+  await Bun.sleep(800) // several watchdog periods with no blocks
+  expect(logs.filter((m) => /stale|recycling|websocket closed/.test(m))).toEqual([])
+  c.mine([{ who: A, amount: 2n }])
+  await until(() => at(ix) === BigInt(c.head()), 3000)
+  expect(await state(ix)).toEqual(truth(c))
+  await ix.close()
 })
 
 test('the status line stops when the chain reaches stopAtBlock', async () => {
@@ -777,7 +823,7 @@ test('a too-many-results error shrinks the range only for that stretch; a block-
   // Once the limit is known, no request exceeds it: only the first (concurrent) round can.
   const oversized = rangedLogFetches(c2, 0).filter((f) => Number(f.toBlock) - Number(f.fromBlock) + 1 > 25)
   expect(oversized.length).toBeLessThanOrEqual(4)
-})
+}, 20_000) // ~2.5–4s alone against Postgres; slower under a full parallel run
 
 test('dense ranges are fetched and applied in bounded pieces, in order', async () => {
   // 3 logs in every block, plus a provider result limit, so pieces end mid-range.
