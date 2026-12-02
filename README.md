@@ -1,4 +1,4 @@
-# evm-indexer (proof of concept)
+# evm-indexer
 
 A small, provider-agnostic EVM event indexer library for Bun. It uses only standard JSON-RPC (`eth_getLogs`, `eth_getBlockByNumber`, `eth_call`, `eth_subscribe`), so any archive endpoint works. It indexes any number of chains into one Postgres or SQLite database, and both the handler and reader APIs are fully typed.
 
