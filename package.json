@@ -15,7 +15,8 @@
     "prepare": "tsc -p tsconfig.build.json",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
-    "preview:publish": "pkg-pr-new publish --no-compact"
+    "preview:publish": "pkg-pr-new publish --no-compact",
+    "prepublishOnly": "echo 'refusing: @gregskril/evm-indexer is never published to npm (installs come from pkg.pr.new)' && exit 1"
   },
   "peerDependencies": {
     "viem": "^2.40.0"

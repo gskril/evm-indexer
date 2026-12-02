@@ -13,7 +13,7 @@ bun add https://pkg.pr.new/gskril/evm-indexer/@gregskril/evm-indexer@<sha>
 
 Use the short commit SHA the bot posts on the pull request or commit. A PR number in place of the SHA (`@12`) gives that PR's latest build. The tarball already contains the Node build in `dist/` (for `@gregskril/evm-indexer/schema`), so no install scripts need to run.
 
-pkg.pr.new builds are public even though this repo is private: anyone with the URL can download them. Don't `npm i @gregskril/evm-indexer` by name; it isn't on npm. (`publishConfig` points at a dead registry so an accidental `npm publish` fails.)
+pkg.pr.new builds are public even though this repo is private: anyone with the URL can download them. Don't `npm i @gregskril/evm-indexer` by name; it isn't on npm. (A `prepublishOnly` script and a `publishConfig` pointing at a dead registry make an accidental publish fail.)
 
 The indexer is Bun only and runs from `src/`. The read side (`@gregskril/evm-indexer/schema`) also works from Node.
 
