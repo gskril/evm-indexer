@@ -362,8 +362,9 @@ export class HeadWatcher {
         this.opts.log('websocket subscribed to newHeads')
         // Catch anything produced while we were connecting; the socket is caught up to that point.
         this.wsHighest = this.highest
-        void this.pollOnce().then(() => {
-          if (this.ws === ws && this.highest > this.wsHighest) this.wsHighest = this.highest
+        void this.pollOnce().then((n) => {
+          // The polled head, not `highest`: a status probe may have fetched a newer one meanwhile.
+          if (this.ws === ws && n !== undefined && n > this.wsHighest) this.wsHighest = n
         })
         return
       }
@@ -392,10 +393,11 @@ export class HeadWatcher {
     this.pollTimer = setInterval(() => this.pollOnce(), this.opts.pollingIntervalMs)
   }
 
-  private async pollOnce() {
+  private async pollOnce(): Promise<bigint | undefined> {
     try {
       const h = await this.http.request<RawHeader>('eth_getBlockByNumber', ['latest', false])
       if (h) this.deliver(h)
+      return h ? BigInt(h.number) : undefined
     } catch (e) {
       this.opts.log(`poll failed: ${(e as Error).message}`)
     }

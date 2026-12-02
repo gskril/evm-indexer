@@ -258,7 +258,7 @@ test('tiny row cache: resuming onto existing tables builds the key filter and st
   // And a rebuild with eviction after every chunk gives the same result.
   await second.reindex()
   expect(await viewState(second)).toEqual(truth(c))
-})
+}, 30_000) // 3.5–8s alone against Postgres; the 5s default timed out under a full run
 
 test('tiny row cache: reorgs that revert new and updated rows stay exact', async () => {
   const c = chain(60, manyKeys)
