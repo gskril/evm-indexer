@@ -134,6 +134,37 @@ export class BunSqliteDialect implements Dialect {
 
 // ---------------------------------------------------------------- Postgres
 
+/**
+ * A Postgres array literal (`{"a","b",NULL}`) for a one-dimensional array of scalars. Every
+ * element is quoted, with `"` and `\` escaped.
+ */
+export function pgArrayLiteral(values: readonly unknown[]): string {
+  const items = values.map((v) => {
+    if (v === null || v === undefined) return 'NULL'
+    if (typeof v === 'object') throw new Error('pgArrayLiteral: only arrays of strings, numbers, bigints and booleans are supported')
+    return `"${String(v).replace(/[\\"]/g, '\\$&')}"`
+  })
+  return `{${items.join(',')}}`
+}
+
+const INT8_MIN = -(2n ** 63n)
+const INT8_MAX = 2n ** 63n - 1n
+
+/**
+ * Bun before 1.4 encodes some parameters in ways Postgres rejects: a JS array is sent as
+ * `a,b` (so every `unnest($1::numeric[])` bulk insert failed), and a bigint is always bound as
+ * int8 (so a uint256 compared with a numeric column overflowed). On those versions, arrays are
+ * sent as array literals and out-of-range bigints as decimal strings. Bun 1.4+ encodes both
+ * correctly (arrays by the parameter's type, bigints as int8 or numeric by size), so its
+ * parameters are passed through unchanged.
+ */
+export function legacyPgParam(p: unknown): unknown {
+  if (Array.isArray(p)) return pgArrayLiteral(p)
+  if (typeof p === 'bigint' && (p < INT8_MIN || p > INT8_MAX)) return p.toString()
+  return p
+}
+const LEGACY_PARAMS = !Bun.semver.satisfies(Bun.version, '>=1.4.0')
+
 class BunPgConnection implements DatabaseConnection {
   private reserved?: Awaited<ReturnType<SQL['reserve']>>
   constructor(private pool: SQL) {}
@@ -141,7 +172,8 @@ class BunPgConnection implements DatabaseConnection {
     return this.reserved ?? this.pool
   }
   async executeQuery<R>(q: CompiledQuery): Promise<QueryResult<R>> {
-    const res: any = await this.target.unsafe(q.sql, q.parameters as any[])
+    const params = LEGACY_PARAMS ? q.parameters.map(legacyPgParam) : q.parameters
+    const res: any = await this.target.unsafe(q.sql, params as any[])
     const rows = [...res] as R[]
     const affected = res.affectedRows ?? res.count
     return { rows, numAffectedRows: affected === undefined || affected === null ? undefined : BigInt(affected) }

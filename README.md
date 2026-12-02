@@ -188,6 +188,7 @@ Railway setup for Postgres:
 ## Status / known gaps
 
 - Bun only, because the indexer uses `bun:sqlite`, `Bun.SQL` and `Bun.serve`. The read side (`@gregskril/evm-indexer/schema` plus any Kysely dialect) also works in Node.
+- Use Bun 1.4 or later. On Bun 1.3, Postgres writes work, but a transaction can fail when its pooled connection reaches `pool.maxLifetime` (a Bun 1.3 bug).
 - In SQLite, `bigint` columns are stored as fixed-width text so they sort correctly. In Postgres they're `numeric(78,0)`.
 - A database created by an earlier version of this library is rejected; start from a new database.
 - Table names are limited to 40 characters, so physical names stay within Postgres's 63-byte identifier limit.
