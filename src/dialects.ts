@@ -135,25 +135,35 @@ export class BunSqliteDialect implements Dialect {
 // ---------------------------------------------------------------- Postgres
 
 /**
- * A Postgres array literal (`{"a","b",NULL}`) for an array parameter. Bun.SQL's own array
- * encoding depends on the Bun version (1.3 sends `a,b`, which Postgres rejects), so array
- * parameters are always sent as literal text and cast in SQL (`$1::numeric[]`).
+ * A Postgres array literal (`{"a","b",NULL}`) for a one-dimensional array of scalars. Every
+ * element is quoted, with `"` and `\` escaped.
  */
 export function pgArrayLiteral(values: readonly unknown[]): string {
-  const items = values.map((v) => (v === null || v === undefined ? 'NULL' : `"${String(v).replace(/[\\"]/g, '\\$&')}"`))
+  const items = values.map((v) => {
+    if (v === null || v === undefined) return 'NULL'
+    if (typeof v === 'object') throw new Error('pgArrayLiteral: only arrays of strings, numbers, bigints and booleans are supported')
+    return `"${String(v).replace(/[\\"]/g, '\\$&')}"`
+  })
   return `{${items.join(',')}}`
 }
 
+const INT8_MIN = -(2n ** 63n)
+const INT8_MAX = 2n ** 63n - 1n
+
 /**
- * Parameters in a form every Bun version sends the same way. Arrays become array literals
- * (see above). Bigints become decimal strings: Bun 1.3 binds a bigint as int8, so a uint256
- * value compared with a numeric column overflowed.
+ * Bun before 1.4 encodes some parameters in ways Postgres rejects: a JS array is sent as
+ * `a,b` (so every `unnest($1::numeric[])` bulk insert failed), and a bigint is always bound as
+ * int8 (so a uint256 compared with a numeric column overflowed). On those versions, arrays are
+ * sent as array literals and out-of-range bigints as decimal strings. Bun 1.4+ encodes both
+ * correctly (arrays by the parameter's type, bigints as int8 or numeric by size), so its
+ * parameters are passed through unchanged.
  */
-function pgParam(p: unknown): unknown {
+export function legacyPgParam(p: unknown): unknown {
   if (Array.isArray(p)) return pgArrayLiteral(p)
-  if (typeof p === 'bigint') return p.toString()
+  if (typeof p === 'bigint' && (p < INT8_MIN || p > INT8_MAX)) return p.toString()
   return p
 }
+const LEGACY_PARAMS = !Bun.semver.satisfies(Bun.version, '>=1.4.0')
 
 class BunPgConnection implements DatabaseConnection {
   private reserved?: Awaited<ReturnType<SQL['reserve']>>
@@ -162,7 +172,7 @@ class BunPgConnection implements DatabaseConnection {
     return this.reserved ?? this.pool
   }
   async executeQuery<R>(q: CompiledQuery): Promise<QueryResult<R>> {
-    const params = q.parameters.map(pgParam)
+    const params = LEGACY_PARAMS ? q.parameters.map(legacyPgParam) : q.parameters
     const res: any = await this.target.unsafe(q.sql, params as any[])
     const rows = [...res] as R[]
     const affected = res.affectedRows ?? res.count

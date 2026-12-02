@@ -148,10 +148,18 @@ test('bulk writes keep text with array-literal syntax and big numbers intact', a
 })
 
 test('pgArrayLiteral quotes every element and escapes quotes and backslashes', async () => {
-  const { pgArrayLiteral } = await import('../src/dialects.ts')
+  const { pgArrayLiteral, legacyPgParam } = await import('../src/dialects.ts')
   expect(pgArrayLiteral([])).toBe('{}')
   expect(pgArrayLiteral([1, 2n, true, null, undefined])).toBe('{"1","2","true",NULL,NULL}')
-  expect(pgArrayLiteral(['a,b', '{c}', 'q"q', 'b\\s', 'NULL'])).toBe('{"a,b","{c}","q\\"q","b\\\\s","NULL"}')
+  expect(pgArrayLiteral(['a,b', '{c}', 'q"q', 'b\\s', 'NULL', ''])).toBe('{"a,b","{c}","q\\"q","b\\\\s","NULL",""}')
+  expect(() => pgArrayLiteral([[1, 2]])).toThrow()
+  expect(() => pgArrayLiteral([{ a: 1 }])).toThrow()
+  // Bigints stay bigints (int8) unless they don't fit
+  expect(legacyPgParam(5n)).toBe(5n)
+  expect(legacyPgParam(2n ** 63n - 1n)).toBe(2n ** 63n - 1n)
+  expect(legacyPgParam(2n ** 63n)).toBe('9223372036854775808')
+  expect(legacyPgParam(-(2n ** 255n))).toBe((-(2n ** 255n)).toString())
+  expect(legacyPgParam('x')).toBe('x')
 })
 
 describe.skipIf(!PG)('postgres pool', () => {
