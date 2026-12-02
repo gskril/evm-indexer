@@ -134,6 +134,16 @@ export class BunSqliteDialect implements Dialect {
 
 // ---------------------------------------------------------------- Postgres
 
+/**
+ * A Postgres array literal (`{"a","b",NULL}`) for an array parameter. Bun.SQL's own array
+ * encoding depends on the Bun version (1.3 sends `a,b`, which Postgres rejects), so array
+ * parameters are always sent as literal text and cast in SQL (`$1::numeric[]`).
+ */
+export function pgArrayLiteral(values: readonly unknown[]): string {
+  const items = values.map((v) => (v === null || v === undefined ? 'NULL' : `"${String(v).replace(/[\\"]/g, '\\$&')}"`))
+  return `{${items.join(',')}}`
+}
+
 class BunPgConnection implements DatabaseConnection {
   private reserved?: Awaited<ReturnType<SQL['reserve']>>
   constructor(private pool: SQL) {}
@@ -141,7 +151,8 @@ class BunPgConnection implements DatabaseConnection {
     return this.reserved ?? this.pool
   }
   async executeQuery<R>(q: CompiledQuery): Promise<QueryResult<R>> {
-    const res: any = await this.target.unsafe(q.sql, q.parameters as any[])
+    const params = q.parameters.map((p) => (Array.isArray(p) ? pgArrayLiteral(p) : p))
+    const res: any = await this.target.unsafe(q.sql, params as any[])
     const rows = [...res] as R[]
     const affected = res.affectedRows ?? res.count
     return { rows, numAffectedRows: affected === undefined || affected === null ? undefined : BigInt(affected) }

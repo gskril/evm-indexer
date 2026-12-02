@@ -129,6 +129,31 @@ test('text keys with lone surrogates match the stored (U+FFFD) value', async () 
   await s.close()
 })
 
+test('bulk writes keep text with array-literal syntax and big numbers intact', async () => {
+  const d = db()
+  const s = await open(d)
+  const names = ['a,b', '{c}', 'say "hi"', 'back\\slash', 'NULL', '', ' padded ', 'x\ny', 'ünï']
+  const big = 2n ** 255n + 12_345n
+  await unit(s, async () => {
+    for (const [i, name] of names.entries()) await s.insert('named', { name, v: i })
+    await s.insert('acct', { id: hex(1), v: big })
+    await s.insert('acct', { id: hex(2), v: -big })
+  })
+  await s.close()
+  const r = await open(d) // fresh cache: reads come from the database
+  for (const [i, name] of names.entries()) expect((await r.find('named', { name }))?.v).toBe(i)
+  expect((await r.find('acct', { id: hex(1) }))?.v).toBe(big)
+  expect((await r.find('acct', { id: hex(2) }))?.v).toBe(-big)
+  await r.close()
+})
+
+test('pgArrayLiteral quotes every element and escapes quotes and backslashes', async () => {
+  const { pgArrayLiteral } = await import('../src/dialects.ts')
+  expect(pgArrayLiteral([])).toBe('{}')
+  expect(pgArrayLiteral([1, 2n, true, null, undefined])).toBe('{"1","2","true",NULL,NULL}')
+  expect(pgArrayLiteral(['a,b', '{c}', 'q"q', 'b\\s', 'NULL'])).toBe('{"a,b","{c}","q\\"q","b\\\\s","NULL"}')
+})
+
 describe.skipIf(!PG)('postgres pool', () => {
   test('recycles connections (idleTimeout, maxLifetime) and keeps serving queries', async () => {
     const { Kysely, sql: ksql } = await import('kysely')
