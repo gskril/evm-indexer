@@ -159,9 +159,28 @@ test('silent websocket is detected by the stale watchdog', async () => {
   expect(await state(ix)).toEqual(truth(c))
   // A block the socket never announces: the watchdog's HTTP check finds it and recycles the socket.
   c.mine([{ who: A, amount: 4n }])
+  await until(() => logs.some((m) => m.includes('websocket stale (rpc has newer blocks), recycling')), 3000)
   await until(() => at(ix) === BigInt(c.head()), 3000)
   expect(await state(ix)).toEqual(truth(c))
-  expect(logs.some((m) => m.includes('websocket stale (rpc has newer blocks), recycling'))).toBe(true)
+  await ix.close()
+})
+
+test('a dead websocket is recycled even when status-line probes fetch the missed blocks first', async () => {
+  const c = chain(20)
+  c.wsSilent = true
+  const logs: string[] = []
+  // Status probes run far more often than the watchdog, so they always see a new block first.
+  const ix = indexer(c, { ws: c.wsUrl, pollingIntervalMs: 30, wsStaleAfterMs: 400, statusLogIntervalMs: 15, log: (m: string) => logs.push(m) })
+  await ix.start()
+  await until(() => logs.some((m) => m.includes('subscribed to newHeads')), 3000)
+  const mining = setInterval(() => c.mine([{ who: A, amount: 1n }]), 500)
+  try {
+    await until(() => logs.some((m) => m.includes('websocket stale (rpc has newer blocks), recycling')), 7000)
+  } finally {
+    clearInterval(mining)
+  }
+  await until(() => at(ix) === BigInt(c.head()), 3000)
+  expect(await state(ix)).toEqual(truth(c))
   await ix.close()
 })
 

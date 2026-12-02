@@ -251,7 +251,7 @@ export type RawHeader = {
  * ws url is given) it polls `eth_getBlockByNumber("latest")` over HTTP and
  * keeps trying to restore the websocket in the background.
  */
-export type HeadProbe = { kind: 'advanced' } | { kind: 'quiet' } | { kind: 'error'; message: string }
+export type HeadProbe = { kind: 'advanced'; number: bigint } | { kind: 'quiet'; number: bigint } | { kind: 'error'; message: string }
 
 export class HeadWatcher {
   private ws?: WebSocket
@@ -261,8 +261,11 @@ export class HeadWatcher {
   private wsFailures = 0
   private lastHeadAt = 0
   private staleTimer?: ReturnType<typeof setInterval>
+  /** Highest head number seen from any source. */
   private highest = -1n
-  private probing = false
+  /** Highest head the current socket is known to be caught up to (its heads, plus the catch-up poll at subscribe). */
+  private wsHighest = -1n
+  private watchdogBusy = false
   mode: 'ws' | 'http' = 'http'
   wsMessages = 0
 
@@ -281,15 +284,24 @@ export class HeadWatcher {
     // ask the HTTP RPC for its head. Same block: the chain is just quiet (some L2s only make blocks
     // when there are transactions), so keep the socket. Newer block or a failed check: recycle it.
     this.staleTimer = setInterval(async () => {
-      if (this.probing || this.mode !== 'ws' || Date.now() - this.lastHeadAt <= this.opts.staleAfterMs) return
-      const r = await this.probe()
-      if (this.stopped || this.mode !== 'ws') return
-      if (r.kind === 'quiet') {
-        this.lastHeadAt = Date.now()
-        return
+      if (this.watchdogBusy || this.mode !== 'ws' || Date.now() - this.lastHeadAt <= this.opts.staleAfterMs) return
+      this.watchdogBusy = true
+      const ws = this.ws
+      try {
+        const r = await this.probe()
+        // Stopped, or the socket was replaced meanwhile: this check is about an old one.
+        if (this.stopped || this.mode !== 'ws' || this.ws !== ws) return
+        // Compared with what this socket delivered, not `highest`: another probe (the status line,
+        // a poll) may already have fetched a block the socket missed.
+        if (r.kind !== 'error' && r.number <= this.wsHighest) {
+          this.lastHeadAt = Date.now()
+          return
+        }
+        this.opts.log(r.kind === 'error' ? `websocket silent and rpc head check failed (${r.message}), recycling` : 'websocket stale (rpc has newer blocks), recycling')
+        ws?.close()
+      } finally {
+        this.watchdogBusy = false
       }
-      this.opts.log(r.kind === 'error' ? `websocket silent and rpc head check failed (${r.message}), recycling` : 'websocket stale (rpc has newer blocks), recycling')
-      this.ws?.close()
     }, this.opts.staleAfterMs)
   }
 
@@ -306,17 +318,15 @@ export class HeadWatcher {
    * 'quiet': the chain has made no block since; 'error': the request failed.
    */
   async probe(): Promise<HeadProbe> {
-    this.probing = true
     try {
       const h = await this.http.request<RawHeader>('eth_getBlockByNumber', ['latest', false])
       if (!h) return { kind: 'error', message: 'no latest block' }
-      const advanced = BigInt(h.number) > this.highest
+      const number = BigInt(h.number)
+      const advanced = number > this.highest
       this.deliver(h)
-      return advanced ? { kind: 'advanced' } : { kind: 'quiet' }
+      return advanced ? { kind: 'advanced', number } : { kind: 'quiet', number }
     } catch (e) {
       return { kind: 'error', message: (e as Error).message }
-    } finally {
-      this.probing = false
     }
   }
 
@@ -350,12 +360,17 @@ export class HeadWatcher {
         clearInterval(this.pollTimer)
         this.pollTimer = undefined
         this.opts.log('websocket subscribed to newHeads')
-        // Catch anything produced while we were connecting.
-        this.pollOnce()
+        // Catch anything produced while we were connecting; the socket is caught up to that point.
+        this.wsHighest = this.highest
+        void this.pollOnce().then(() => {
+          if (this.ws === ws && this.highest > this.wsHighest) this.wsHighest = this.highest
+        })
         return
       }
       if (d.method === 'eth_subscription' && d.params?.result) {
         this.lastHeadAt = Date.now()
+        const n = BigInt(d.params.result.number)
+        if (n > this.wsHighest) this.wsHighest = n
         this.deliver(d.params.result)
       }
     }

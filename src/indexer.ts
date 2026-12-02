@@ -446,7 +446,9 @@ class ChainSync {
     const snap = () => ({ cursor: this.cursor, head: this.lastHead?.number, logs: this.metrics.logs, rpc: this.totalRequests(), reorgs: this.metrics.reorgs })
     const signed = (d: bigint) => (d < 0n ? `${d}` : `+${d}`)
     let prev = snap()
+    let busy = false // a status probe can outlast the interval when the RPC is failing
     this.statusTimer = setInterval(async () => {
+      if (busy) return
       const before = prev
       const now = (prev = snap())
       const mode = this.watcher?.mode ?? 'http'
@@ -457,7 +459,13 @@ class ChainSync {
       // The head number didn't move and no reorg replaced a block at the same height: ask the RPC
       // whether the chain is just quiet (no warning) or we're missing heads.
       if (!(now.head === undefined || (now.head === before.head && now.reorgs === before.reorgs))) return this.log(line)
-      const r: HeadProbe = this.watcher ? await this.watcher.probe() : { kind: 'error', message: 'not following the head' }
+      let r: HeadProbe = { kind: 'error', message: 'not following the head' }
+      busy = true
+      try {
+        if (this.watcher) r = await this.watcher.probe()
+      } finally {
+        busy = false
+      }
       if (!this.statusTimer) return
       if (r.kind === 'quiet') this.log(`${line} · no new blocks on chain`)
       else if (r.kind === 'advanced') this.log(`warning: no new head for ${dur} (${mode}) but the rpc has newer blocks; catching up · at block ${now.cursor}`)
