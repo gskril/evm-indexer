@@ -2,6 +2,7 @@
   "name": "@gregskril/evm-indexer",
   "version": "0.0.1",
   "description": "Provider-agnostic, reorg-safe EVM event indexer for Bun, with typed Kysely reads",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/gskril/evm-indexer.git"
