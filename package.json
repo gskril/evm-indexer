@@ -24,12 +24,12 @@
   "devDependencies": {
     "marked": "^17",
     "viem": "^2.41.2",
-    "pkg-pr-new": "0.0.95"
-  },
-  "dependencies": {
-    "kysely": "^0.29.9",
+    "pkg-pr-new": "0.0.95",
     "typescript": "5.9.3",
     "bun-types": "^1.2.8"
+  },
+  "dependencies": {
+    "kysely": "^0.29.9"
   },
   "exports": {
     ".": {
