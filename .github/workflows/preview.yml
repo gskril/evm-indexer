@@ -7,7 +7,7 @@ on:
   pull_request:
 
 permissions:
-  contents: read # private repo: checkout needs it
+  contents: read
 
 jobs:
   publish:

@@ -5,13 +5,13 @@
     "": {
       "name": "@gregskril/evm-indexer",
       "dependencies": {
-        "bun-types": "^1.2.8",
         "kysely": "^0.29.9",
-        "typescript": "5.9.3",
       },
       "devDependencies": {
+        "bun-types": "^1.2.8",
         "marked": "^17",
         "pkg-pr-new": "0.0.95",
+        "typescript": "5.9.3",
         "viem": "^2.41.2",
       },
       "peerDependencies": {
