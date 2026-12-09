@@ -569,11 +569,11 @@ export class Store<S extends Schema = Schema> {
       out[c] = v === null ? null
         : t === 'bigint' ? BigInt(v as any)
         : t === 'bool' ? !!v
-        : t === 'json' ? JSON.parse(JSON.stringify(v, jsonReplacer))
+        : t === 'json' ? JSON.parse(JSON.stringify(v, jsonStoreReplacer))
         : t === 'hex' ? String(v).toLowerCase()
         : t === 'int' ? Number(v)
-        // Drivers bind lone surrogates as U+FFFD; normalize so keys match what's stored.
-        : t === 'text' && typeof v === 'string' ? wellFormed(v)
+        // Drivers bind lone surrogates as U+FFFD, and Postgres rejects NUL in text; normalize so keys match what's stored.
+        : t === 'text' && typeof v === 'string' ? textValue(v)
         : v
     }
     return out
@@ -1028,6 +1028,20 @@ const syncValue = (s: SyncInfo) => JSON.stringify({ name: s.name, head: s.head =
 const wellFormed = (s: string) => {
   const w = s as string & { isWellFormed(): boolean; toWellFormed(): string }
   return w.isWellFormed() ? s : w.toWellFormed()
+}
+/**
+ * Postgres can't store U+0000 in text or jsonb, and on-chain strings (ENS names, text records) do contain it.
+ * Strip it on every dialect, so SQLite and Postgres builds hold the same values.
+ */
+const stripNul = (s: string) => (s.includes('\0') ? s.replaceAll('\0', '') : s)
+const textValue = (s: string) => wellFormed(stripNul(s))
+const jsonStoreReplacer = (k: string, v: unknown) => {
+  if (typeof v === 'string') return stripNul(v)
+  // Object keys too: jsonb rejects \u0000 anywhere.
+  if (v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).some((key) => key.includes('\0'))) {
+    return Object.fromEntries(Object.entries(v).map(([key, x]) => [stripNul(key), x]))
+  }
+  return jsonReplacer(k, v)
 }
 
 /** Primary keys read per query when building a key filter. */
