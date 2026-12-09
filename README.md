@@ -57,7 +57,11 @@ indexer.on('Token:DelegateVotesChanged', async ({ event, db, chain }) => {
 
 indexer.serve({ port: 42069 }) // /health, /ready, /status
 process.on('SIGTERM', () => void indexer.close().then(() => process.exit(0)))
-await indexer.start()
+// Exit non-zero on a fatal error (bad RPC config at boot, every RPC down for `rpcOutageMs`, a reorg deeper
+// than finality) so the platform restarts the process. `done` also covers errors after start() resolves.
+const die = (e: Error) => { console.error(`indexer failed: ${e.message}`); process.exit(1) }
+indexer.done.catch(die)
+await indexer.start().catch(die)
 ```
 
 Consumers read through one view per table (`SELECT * FROM delegate`). Each view points at the live build's tables. See [Typed reads](#typed-reads).
@@ -136,6 +140,9 @@ Writes don't hit the database one at a time:
   - `eth_getLogs` must return a known receipt's logs, which catches pruned log history.
 
   `eth_getCode` alone is not enough: pruned nodes were observed serving bytecode for old blocks.
+
+  An endpoint that can't be reached or rejects requests (bad API key, inactive app, quota) is skipped with a warning, and the chain runs on its other endpoints. If none is usable, `start()` rejects at once with a `PreflightError` that names each endpoint and its error.
+- **RPC failover.** Transport failures, provider/account errors (HTTP 401/402/403, or "inactive", "unauthorized", API key, quota or billing messages) and responses with nothing but rate-limit or internal errors move requests to the next endpoint, with backoff. When only some items of a batch fail transiently, those are retried on the same endpoint. Reverts and other request errors go back to the caller and never count against the endpoint. If every endpoint keeps failing for `rpcOutageMs` (per chain, default 5 minutes), the indexer fails: `start()` rejects during backfill, and `indexer.done` rejects once live. Lower it to be alerted sooner.
 - **Websocket → HTTP.** If the socket drops, the indexer polls over HTTP immediately and reconnects in the background with backoff. A watchdog recycles a socket that stays connected but stops delivering heads.
 - **Reindex without RPC.** `indexer.reindex()` replays the raw-log cache and cached `eth_call` results.
 
@@ -165,7 +172,7 @@ The id hashes handler *source text*. If behaviour changes through something the 
 
 | Path | 200 when |
 |---|---|
-| `/health` | The process is up and the database is readable. Returns 503 after a fatal error, e.g. preflight failure or a reorg deeper than finality. |
+| `/health` | The process is up and the database is readable. Returns 503 after a fatal error, e.g. preflight failure, every RPC down for `rpcOutageMs` (default 5 minutes), or a reorg deeper than finality. |
 | `/ready` | This process is live (views point at its tables), and every chain is within `readiness.maxLagBlocks` of its head (default 20) with a head received within `readiness.maxHeadAgeMs` (default 60s). |
 | `/status` | Always 200. JSON with build, instance (table set), live instance, phase, and per chain: cursor, head, lag, head age, finalized block, websocket/http mode, RPC count and last error. |
 

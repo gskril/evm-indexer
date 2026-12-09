@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { createIndexer, createReader, generateTypes, PreflightError, t, table } from '../src/index.ts'
+import { createIndexer, createReader, generateTypes, PreflightError, RpcUnavailableError, t, table } from '../src/index.ts'
 import { COUNTER, COUNTER2, counterAbi, INC, MockChain, type MockLog } from './mock-chain.ts'
 
 const A = '0x00000000000000000000000000000000000000a1'
@@ -42,7 +42,7 @@ const schema = {
   totals: table({ who: t.hex().primaryKey(), total: t.bigint().notNull() }),
   incs: table({ id: t.text().primaryKey(), who: t.hex().notNull(), amount: t.bigint().notNull(), block: t.bigint().notNull() }),
 }
-const CHAIN_KEYS = new Set(['ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'statusLogIntervalMs', 'initialBlockRange', 'maxChunkLogs', 'maxResponseBytes', 'concurrency', 'tipDistance', 'finality', 'useBloom'])
+const CHAIN_KEYS = new Set(['rpc', 'rpcOutageMs', 'ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'statusLogIntervalMs', 'initialBlockRange', 'maxChunkLogs', 'maxResponseBytes', 'concurrency', 'tipDistance', 'finality', 'useBloom'])
 function split(opts: Record<string, any>) {
   const chainOpts: Record<string, any> = {}
   const rest: Record<string, any> = {}
@@ -202,6 +202,97 @@ test('non-archive node is rejected before indexing', async () => {
   c.archive = false
   await expect(indexer(c).start()).rejects.toBeInstanceOf(PreflightError)
 })
+
+/** An RPC whose provider account is dead: every request gets Alchemy's "App is inactive". */
+function inactiveRpc() {
+  const s = Bun.serve({ port: 0, fetch: async (req) => {
+      const body: any = await req.json()
+      return Response.json({ jsonrpc: '2.0', id: Array.isArray(body) ? null : body.id, error: { code: -32600, message: 'App is inactive. Please create a new app' } }, { status: 401 })
+    },
+  })
+  return { url: `http://127.0.0.1:${s.port}/v2/abcdefghijklmnop1234`, stop: () => s.stop(true) }
+}
+
+test('a dead endpoint (inactive app) is skipped at boot when another one works', async () => {
+  const c = chain(10, every3)
+  c.finalizedLag = 0
+  const dead = inactiveRpc()
+  const logs: string[] = []
+  try {
+    const ix = indexer(c, { rpc: [dead.url, c.url], stopAtBlock: 10, log: (m: string) => logs.push(m) })
+    await ix.start()
+    expect(at(ix)).toBe(10n)
+    expect(logs.some((m) => m.includes('warning: skipping rpc') && m.includes('App is inactive') && !m.includes('abcdefghijklmnop1234'))).toBe(true)
+  } finally {
+    dead.stop()
+  }
+})
+
+test('every endpoint dead at boot fails fast with a readable PreflightError', async () => {
+  const c = chain(10)
+  const dead = inactiveRpc()
+  try {
+    const ix = indexer(c, { rpc: [dead.url] })
+    const t0 = Date.now()
+    const err = await ix.start().catch((e) => e)
+    expect(Date.now() - t0).toBeLessThan(10_000)
+    expect(err).toBeInstanceOf(PreflightError)
+    expect(err.message).toBe(`no usable RPC endpoint for chain ${c.chainId}: http://127.0.0.1:${new URL(dead.url).port}/v2/***: endpoint rejected the request (HTTP 401, code -32600): App is inactive. Please create a new app`)
+    // done reports the same failure.
+    expect(await ix.done.catch((e) => e)).toBe(err)
+  } finally {
+    dead.stop()
+  }
+})
+
+test('an endpoint that fails partway through preflight is skipped, not called "not an archive node"', async () => {
+  const c = chain(10, every3)
+  c.finalizedLag = 0
+  // Proxies to the mock chain but goes down for historical state lookups.
+  const flaky = Bun.serve({ port: 0, fetch: async (req) => {
+      const body: any = await req.json()
+      if (!Array.isArray(body) && body.method === 'eth_getTransactionCount') return new Response('bad gateway', { status: 502 })
+      return fetch(c.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    },
+  })
+  const logs: string[] = []
+  try {
+    const ix = indexer(c, { rpc: [`http://127.0.0.1:${flaky.port}/`, c.url], stopAtBlock: 10, log: (m: string) => logs.push(m) })
+    await ix.start()
+    expect(at(ix)).toBe(10n)
+    expect(logs.some((m) => m.includes('warning: skipping rpc') && m.includes('502'))).toBe(true)
+  } finally {
+    flaky.stop(true)
+  }
+}, 30_000)
+
+test('stop() during an RPC outage returns promptly and resolves done', async () => {
+  const c = chain(20, every3)
+  const ix = indexer(c, { ws: c.wsUrl, pollingIntervalMs: 60_000 })
+  await ix.start()
+  await until(() => ix.chain('local').headMode === 'ws')
+  // Heads keep arriving over the websocket while every HTTP request fails, so a head is stuck riding out the outage.
+  c.rpcDown = true
+  c.mine([{ who: A, amount: 5n }])
+  await Bun.sleep(1_500)
+  const t0 = Date.now()
+  await ix.stop()
+  expect(Date.now() - t0).toBeLessThan(20_000)
+  expect(await ix.done.then(() => 'resolved', () => 'rejected')).toBe('resolved')
+  c.rpcDown = false
+}, 40_000)
+
+test('every RPC down for rpcOutageMs while live is fatal and rejects done', async () => {
+  const c = chain(20, every3)
+  const ix = indexer(c, { rpcOutageMs: 1_000 })
+  await ix.start()
+  c.rpcDown = true
+  const e = await ix.done.then(() => undefined, (x) => x)
+  c.rpcDown = false
+  expect(e).toBeInstanceOf(RpcUnavailableError)
+  expect(e.message).toContain('all RPC endpoints failing')
+  expect(ix.status().phase).toBe('failed')
+}, 30_000)
 
 test('preflight skips L2 system txs whose nonce never increments (Arbitrum 0x6a)', async () => {
   const c = chain(10, every3)
