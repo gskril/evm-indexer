@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { createIndexer, createReader, generateTypes, PreflightError, t, table } from '../src/index.ts'
+import { createIndexer, createReader, generateTypes, PreflightError, RpcUnavailableError, t, table } from '../src/index.ts'
 import { COUNTER, COUNTER2, counterAbi, INC, MockChain, type MockLog } from './mock-chain.ts'
 
 const A = '0x00000000000000000000000000000000000000a1'
@@ -42,7 +42,7 @@ const schema = {
   totals: table({ who: t.hex().primaryKey(), total: t.bigint().notNull() }),
   incs: table({ id: t.text().primaryKey(), who: t.hex().notNull(), amount: t.bigint().notNull(), block: t.bigint().notNull() }),
 }
-const CHAIN_KEYS = new Set(['rpc', 'ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'statusLogIntervalMs', 'initialBlockRange', 'maxChunkLogs', 'maxResponseBytes', 'concurrency', 'tipDistance', 'finality', 'useBloom'])
+const CHAIN_KEYS = new Set(['rpc', 'rpcOutageMs', 'ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'statusLogIntervalMs', 'initialBlockRange', 'maxChunkLogs', 'maxResponseBytes', 'concurrency', 'tipDistance', 'finality', 'useBloom'])
 function split(opts: Record<string, any>) {
   const chainOpts: Record<string, any> = {}
   const rest: Record<string, any> = {}
@@ -281,6 +281,18 @@ test('stop() during an RPC outage returns promptly and resolves done', async () 
   expect(await ix.done.then(() => 'resolved', () => 'rejected')).toBe('resolved')
   c.rpcDown = false
 }, 40_000)
+
+test('every RPC down for rpcOutageMs while live is fatal and rejects done', async () => {
+  const c = chain(20, every3)
+  const ix = indexer(c, { rpcOutageMs: 1_000 })
+  await ix.start()
+  c.rpcDown = true
+  const e = await ix.done.then(() => undefined, (x) => x)
+  c.rpcDown = false
+  expect(e).toBeInstanceOf(RpcUnavailableError)
+  expect(e.message).toContain('all RPC endpoints failing')
+  expect(ix.status().phase).toBe('failed')
+}, 30_000)
 
 test('preflight skips L2 system txs whose nonce never increments (Arbitrum 0x6a)', async () => {
   const c = chain(10, every3)
