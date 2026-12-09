@@ -215,6 +215,7 @@ Every build has an id: a hash of the schema, chains, contract config, handler an
   - A process holds a lease on its tables: a heartbeat in `_builds`, with `leaseMs` defaulting to 30s.
   - A redeploy can have the same build id, for example when only an env var changed. If the old process is still running, the new one takes a fresh table set (`<buildId>r1`) and replays from the cache.
   - `indexer.close()` on SIGTERM releases the lease, so the next start resumes those tables directly.
+  - A failure releases the lease too, before `start()` or `indexer.done` rejects, so a process that exits on the error restarts into the same tables. Only a hard kill (OOM, SIGKILL) leaves the lease held until `leaseMs` passes.
 - **Newest process wins the views.** A process only takes the views if no more recently started process is live, so an old process that is still running can't take them back.
 
 The id hashes handler *source text*. If behaviour changes through something the source doesn't show, bump `version`. Examples: an imported helper, an env var, a closed-over value.

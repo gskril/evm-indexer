@@ -489,7 +489,7 @@ class ChainSync {
     this.lastError = e.message
     this.phase = 'failed'
     this.log(`fatal: ${e.message}`)
-    this.ix.fail(e)
+    void this.ix.fail(e)
   }
 
   stopStatusLog() {
@@ -1225,6 +1225,7 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
   private publishing?: Promise<void>
   private server?: ReturnType<typeof Bun.serve>
   private settle!: { resolve: () => void; reject: (e: Error) => void }
+  private failing?: Promise<void>
   /**
    * Settles when indexing ends: resolves after stop() or close() (also needed after a stopAtBlock run),
    * rejects with the error that made the indexer fail. start() resolves once the indexer is live, so errors after that (every RPC
@@ -1303,14 +1304,19 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
     try {
       await this.run()
     } catch (e) {
-      this.fail(e as Error)
+      await this.fail(e as Error)
       throw e
     }
   }
 
-  /** Mark the indexer failed (health 503) and stop all chains. */
-  fail(e: Error) {
-    this.settle.reject(e)
+  /**
+   * Mark the indexer failed (health 503), stop all chains, and give up the lease. `done` (and start())
+   * reject only after the lease is released, so a process that exits on them right away lets its
+   * restart resume the same tables instead of waiting out the lease on a fresh instance (which
+   * replays the whole log cache).
+   */
+  async fail(e: Error) {
+    if (this.failing) return this.failing
     this.phase = 'failed'
     this.lastError = e.message
     this.stopped = true
@@ -1318,6 +1324,15 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
       c.watcher?.stop()
       c.stopStatusLog()
     }
+    this.failing = (async () => {
+      // Bounded: a database that is down must not keep the process from exiting.
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<void>((r) => (timer = setTimeout(r, 5_000)))
+      await Promise.race([this._store?.release(), timeout]).catch(() => {})
+      clearTimeout(timer)
+      this.settle.reject(e)
+    })()
+    return this.failing
   }
 
   private async run() {
