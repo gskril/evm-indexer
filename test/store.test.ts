@@ -26,6 +26,7 @@ function db() {
 const schema = {
   acct: table({ id: t.hex().primaryKey(), v: t.bigint().notNull() }),
   named: table({ name: t.text().primaryKey(), v: t.int().notNull() }),
+  doc: table({ id: t.int().primaryKey(), label: t.text(), body: t.json() }),
 }
 const open = (d: ReturnType<typeof db>, maxCacheRows = 0, keyFilterAfterMisses = 0) => Store.open(d.database, schema, { buildHash: 'b1', pgSchema: d.pgSchema, maxCacheRows, keyFilterAfterMisses, log: () => {} })
 const hex = (i: number) => `0x${i.toString(16).padStart(40, '0')}` as const
@@ -126,6 +127,19 @@ test('text keys with lone surrogates match the stored (U+FFFD) value', async () 
   s = await open(d) // filter built by scanning
   await unit(s, () => s.upsert('named', { name: 'x\uD800y', v: 1 }, (r) => ({ v: r.v + 1 })))
   expect((await s.find('named', { name: 'x\uFFFDy' }))?.v).toBe(10)
+  await s.close()
+})
+
+test('NUL characters in text and json are rejected with the column name', async () => {
+  const s = await open(db())
+  s.begin(1, 1_000_000n)
+  await expect(s.insert('named', { name: 'a\0b', v: 1 })).rejects.toThrow('named.name contains a NUL character')
+  await expect(s.find('named', { name: 'a\0b' })).rejects.toThrow('named.name contains a NUL character')
+  await expect(s.insert('doc', { id: 1, label: 'x', body: { n: ['ok', { 'k\0': 1 }] } })).rejects.toThrow('doc.body contains a NUL character')
+  await expect(s.insert('doc', { id: 2, label: 'x', body: { n: { s: '\0' } } })).rejects.toThrow('doc.body contains a NUL character')
+  await s.insert('doc', { id: 3, label: 'no nul here', body: { n: ['\\0', 1] } })
+  await s.commit()
+  expect((await s.find('doc', { id: 3 }))?.body).toEqual({ n: ['\\0', 1] })
   await s.close()
 })
 
