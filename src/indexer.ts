@@ -64,12 +64,11 @@ export type ChainConfig = {
   /** Recycle the websocket if no head arrives for this long. Default 60s. */
   wsStaleAfterMs?: number
   /**
-   * Seconds every RPC endpoint may keep failing (nothing succeeding) before the indexer gives up:
+   * Milliseconds every RPC endpoint may keep failing (nothing succeeding) before the indexer gives up:
    * `start()` rejects during backfill, `indexer.done` rejects once live. Lower it to be alerted sooner.
-   * @unit seconds
-   * @default 300
+   * @default 300_000 (5 minutes)
    */
-  rpcOutage?: number
+  rpcOutageMs?: number
   /**
    * While following the head, log a one-line summary this often: block, lag, head mode, and
    * blocks/logs/RPC requests/reorgs since the last line. A warning if no new head arrived in that
@@ -269,7 +268,7 @@ class ChainSync {
     this.cfg = { maxBlockRange: 100_000, initialBlockRange: 10_000, concurrency: 4, maxChunkLogs: 5_000, tipDistance: 10, pollingIntervalMs: 2_000, useBloom: true, ...config }
     this.id = config.id
     this.rangeEstimate = this.cfg.initialBlockRange
-    this.rpc = new HttpRpc({ urls: Array.isArray(config.rpc) ? config.rpc : [config.rpc], maxResponseBytes: config.maxResponseBytes ?? 8 * 1024 * 1024, outageMs: (config.rpcOutage ?? 300) * 1000, log: (m) => this.log(m) })
+    this.rpc = new HttpRpc({ urls: Array.isArray(config.rpc) ? config.rpc : [config.rpc], maxResponseBytes: config.maxResponseBytes ?? 8 * 1024 * 1024, outageMs: config.rpcOutageMs ?? 300_000, log: (m) => this.log(m) })
     this.placements = placements(ix.contracts, name)
     this.stopAt = config.stopAtBlock === undefined ? undefined : BigInt(config.stopAtBlock)
   }
@@ -1223,7 +1222,7 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
   /**
    * Settles when indexing ends: resolves after stop() or close() (also needed after a stopAtBlock run),
    * rejects with the error that made the indexer fail. start() resolves once the indexer is live, so errors after that (every RPC
-   * endpoint down for `rpcOutage` seconds, a reorg deeper than finality, a lost lease) only reach the process
+   * endpoint down for `rpcOutageMs`, a reorg deeper than finality, a lost lease) only reach the process
    * through here. To exit on them: `indexer.done.catch((e) => { console.error(e.message); process.exit(1) })`.
    */
   readonly done: Promise<void>
