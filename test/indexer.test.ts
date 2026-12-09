@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { createIndexer, createReader, generateTypes, PreflightError, RpcUnavailableError, t, table } from '../src/index.ts'
+import { createIndexer, createReader, generateTypes, PreflightError, readSyncStatus, RpcUnavailableError, t, table } from '../src/index.ts'
 import { COUNTER, COUNTER2, counterAbi, INC, MockChain, type MockLog } from './mock-chain.ts'
 
 const A = '0x00000000000000000000000000000000000000a1'
@@ -725,6 +725,47 @@ test('typed reader decodes bigint/bool/json/int columns on both backends, from a
   const reader = createReader(rich, db)
   const viaReader = await reader.selectFrom('item').select(['id', 'amount', 'flag']).where('id', '=', r.id).executeTakeFirstOrThrow()
   expect(viaReader).toEqual({ id: r.id, amount: r.amount, flag: true })
+  await reader.destroy()
+})
+
+test('readSyncStatus: a separate reader sees the live build, its cursor, head and writer liveness', async () => {
+  const c = chain(30, every3)
+  const db = sharedDb()
+  const reader = createReader(schema, db)
+  expect(await readSyncStatus(reader)).toEqual({ liveBuild: null, heartbeatAt: null, writerAlive: false, chains: [] })
+
+  const ix = indexer(c, db)
+  await ix.start()
+  for (let i = 0; i < 3; i++) c.mine([{ who: A, amount: 5n }])
+  await until(() => ix.status().ready && at(ix) === BigInt(c.head()))
+  const t0 = Date.now()
+  const s = await readSyncStatus(reader)
+  expect(s.liveBuild).toBe(ix.status().instance)
+  expect(s.writerAlive).toBe(true)
+  expect(s.chains).toHaveLength(1)
+  const ch = s.chains[0]!
+  expect(ch).toMatchObject({ chainId: c.chainId, name: 'local', block: BigInt(c.head()), head: BigInt(c.head()), lagBlocks: 0 })
+  expect(t0 - ch.updatedAt!).toBeLessThan(5000)
+
+  // In one read-only snapshot, the rows match the reported block.
+  await reader.transaction().setIsolationLevel('repeatable read').setAccessMode('read only').execute(async (trx) => {
+    const sync = await readSyncStatus(trx)
+    const n = Number((await trx.selectFrom('incs').select((eb) => eb.fn.countAll().as('c')).executeTakeFirstOrThrow()).c)
+    expect(n).toBe(c.blocks.filter((b) => b.number <= Number(sync.chains[0]!.block)).reduce((a, b) => a + b.logs.length, 0))
+  })
+
+  // A read-only transaction on the reader doesn't block the indexer's writes. (Postgres only here: on
+  // SQLite, connections to one file in one process share a lock, so this would wait on itself.)
+  if (PG) await reader.transaction().setAccessMode('read only').execute(async (trx) => {
+    await readSyncStatus(trx)
+    c.mine([{ who: B, amount: 1n }])
+    await until(() => at(ix) === BigInt(c.head()))
+  })
+
+  await ix.close()
+  const after = await readSyncStatus(reader)
+  expect(after.writerAlive).toBe(false)
+  expect(after.chains[0]!.block).toBe(BigInt(c.head()))
   await reader.destroy()
 })
 

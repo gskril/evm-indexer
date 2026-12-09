@@ -760,6 +760,7 @@ class ChainSync {
             await s.setCachedTo(this.id, fin)
           }
           await s.setCursor(this.id, to)
+          await s.setSyncInfo(this.id, this.name, this.lastHead?.number)
           await s.commit()
           this.cursor = to
           this.newChildren = this.newChildren.slice(children.length)

@@ -17,6 +17,7 @@ import {
   SqliteAdapter,
   SqliteIntrospector,
   SqliteQueryCompiler,
+  type TransactionSettings,
 } from 'kysely'
 
 /** Serialises async critical sections within this process. */
@@ -104,9 +105,11 @@ class BunSqliteDriver implements Driver {
     this.release = await this.mutex.lock()
     return this.conn!
   }
-  async beginTransaction(c: DatabaseConnection) {
-    // IMMEDIATE takes the write lock up front, so two processes never deadlock upgrading.
-    await c.executeQuery({ sql: 'BEGIN IMMEDIATE', parameters: [], query: undefined as never, queryId: undefined as never })
+  async beginTransaction(c: DatabaseConnection, settings: TransactionSettings = {}) {
+    // IMMEDIATE takes the write lock up front, so two processes never deadlock upgrading. A read-only
+    // transaction (e.g. an API reading the views) starts DEFERRED: a WAL snapshot, without the lock.
+    const sql = settings.accessMode === 'read only' ? 'BEGIN DEFERRED' : 'BEGIN IMMEDIATE'
+    await c.executeQuery({ sql, parameters: [], query: undefined as never, queryId: undefined as never })
   }
   async commitTransaction(c: DatabaseConnection) {
     await c.executeQuery({ sql: 'COMMIT', parameters: [], query: undefined as never, queryId: undefined as never })
@@ -178,10 +181,10 @@ class BunPgConnection implements DatabaseConnection {
     const affected = res.affectedRows ?? res.count
     return { rows, numAffectedRows: affected === undefined || affected === null ? undefined : BigInt(affected) }
   }
-  async begin() {
+  async begin(begin = 'BEGIN') {
     const r = await this.pool.reserve()
     try {
-      await r.unsafe('BEGIN')
+      await r.unsafe(begin)
     } catch (e) {
       // Kysely won't call rollback for a transaction that never started; give the connection back.
       r.release()
@@ -213,7 +216,12 @@ class BunPgDriver implements Driver {
   async init() {}
   // Plain queries share the pool; a transaction reserves one connection until it ends.
   async acquireConnection() { return new BunPgConnection(this.pool) }
-  async beginTransaction(c: DatabaseConnection) { await (c as BunPgConnection).begin() }
+  async beginTransaction(c: DatabaseConnection, settings: TransactionSettings = {}) {
+    let begin = 'BEGIN'
+    if (settings.isolationLevel) begin += ` ISOLATION LEVEL ${settings.isolationLevel.toUpperCase()}`
+    if (settings.accessMode) begin += ` ${settings.accessMode.toUpperCase()}`
+    await (c as BunPgConnection).begin(begin)
+  }
   async commitTransaction(c: DatabaseConnection) { await (c as BunPgConnection).end('COMMIT') }
   async rollbackTransaction(c: DatabaseConnection) { await (c as BunPgConnection).end('ROLLBACK') }
   async releaseConnection() {}

@@ -390,6 +390,10 @@ export class Store<S extends Schema = Schema> {
   setCursor(chainId: number, n: bigint) {
     return this.chainMeta(chainId, `cursor:${this.id}:${chainId}`, String(n))
   }
+  /** Freshness for readers (`readSyncStatus`): the head seen and the time, committed with the cursor. */
+  setSyncInfo(chainId: number, name: string, head: bigint | undefined) {
+    return this.chainMeta(chainId, `sync:${this.id}:${chainId}`, JSON.stringify({ name, head: head === undefined ? null : String(head), at: Date.now() }))
+  }
   /** Highest block whose logs (for this instance's filters) are in the shared `_logs` cache. */
   getCachedTo(chainId: number) {
     return this.cachedTo.get(chainId)
@@ -964,7 +968,7 @@ export class Store<S extends Schema = Schema> {
       if (row && Date.now() - Number(row.heartbeat_at) <= this.leaseMs) throw new Error(`refusing to drop build ${id}: held by a running process`)
       for (const t of row ? (JSON.parse(row.tables) as string[]) : []) await sql`DROP TABLE IF EXISTS ${this.viewRef(`${t}__${id}`)}`.execute(q)
       for (const t of ['_undo', '_pending_logs', '_blocks', '_children'] as const) await q.deleteFrom(t).where('build', '=', id).execute()
-      await q.deleteFrom('_meta').where((eb) => eb.or([eb('key', 'like', `cursor:${id}:%`), eb('key', 'like', `cached_to:${id}:%`)])).execute()
+      await q.deleteFrom('_meta').where((eb) => eb.or([eb('key', 'like', `cursor:${id}:%`), eb('key', 'like', `cached_to:${id}:%`), eb('key', 'like', `sync:${id}:%`)])).execute()
       await q.deleteFrom('_builds').where('id', '=', id).execute()
     })
   }
