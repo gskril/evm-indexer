@@ -311,6 +311,31 @@ test('handler failure leaves no partial state (atomic chunks)', async () => {
   expect(await ix.store.cursor(c.chainId)).toBeUndefined()
 })
 
+test('a crash releases the lease, so a restart that exits without close() resumes the same tables', async () => {
+  const c = chain(60, every3)
+  c.finalizedLag = 0
+  const db = { ...sharedDb(), leaseMs: 60_000 } // a restart never waits this out
+  // Crash during backfill: start() rejects (the README's die() exits right here, without close()).
+  const first = indexer(c, { ...db, initialBlockRange: 10 }, (amount) => { if (amount === 33n) throw new Error('boom') })
+  await expect(first.start()).rejects.toThrow('boom')
+  expect(await first.store.cursor(c.chainId)).toBeGreaterThan(0n)
+
+  // Fatal error while live: done rejects.
+  const second = indexer(c, { ...db, rpcOutageMs: 1_000 })
+  await second.start()
+  await until(() => second.status().ready)
+  expect(second.store.id).toBe(first.store.id)
+  c.rpcDown = true
+  await expect(second.done).rejects.toBeInstanceOf(RpcUnavailableError)
+  c.rpcDown = false
+
+  const third = indexer(c, db)
+  await third.start()
+  await until(() => third.status().ready && at(third) === BigInt(c.head()))
+  expect(third.store.id).toBe(first.store.id)
+  expect(await state(third)).toEqual(truth(c))
+}, 30_000)
+
 test('a restarted run resumes from its saved cursor and says so', async () => {
   const c = chain(80, every3)
   c.finalizedLag = 0
