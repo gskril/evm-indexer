@@ -8,10 +8,14 @@ export const COUNTER = '0x00000000000000000000000000000000000c0de1'
 export const COUNTER2 = '0x00000000000000000000000000000000000c0de2'
 export const counterAbi = parseAbi(['event Inc(address indexed who, uint256 amount)', 'function value() view returns (uint256)'])
 export const INC = toEventSelector(counterAbi[0])
+/** A registry: links child registries with Link(child) and emits Inc like a counter. */
+export const registryAbi = parseAbi(['event Inc(address indexed who, uint256 amount)', 'event Link(address indexed child)'])
+export const LINK = toEventSelector(registryAbi[1])
 const EOA = '0x000000000000000000000000000000000000beef'
 const ARBOS = '0x00000000000000000000000000000000000a4b05'
 
-export type MockLog = { who: `0x${string}`; amount: bigint; address?: `0x${string}` }
+/** An Inc(who, amount) log, or with `link` a Link(child = who) log. */
+export type MockLog = { who: `0x${string}`; amount: bigint; address?: `0x${string}`; link?: true }
 type Block = { number: number; hash: `0x${string}`; parentHash: `0x${string}`; timestamp: number; logs: MockLog[]; bloom: `0x${string}` }
 
 function bloomOf(values: `0x${string}`[]): `0x${string}` {
@@ -53,7 +57,7 @@ export class MockChain {
     const number = this.blocks.length
     const parentHash = number === 0 ? (`0x${'0'.repeat(64)}` as const) : this.blocks[number - 1]!.hash
     const hash = keccak256(toHex(`${fork}:${number}:${parentHash}`))
-    const bloom = logs.length ? bloomOf([...new Set(logs.map((l) => l.address ?? COUNTER)), INC]) : (`0x${'0'.repeat(511)}1` as `0x${string}`) // nonzero, no match
+    const bloom = logs.length ? bloomOf([...new Set(logs.map((l) => l.address ?? COUNTER)), INC, ...(logs.some((l) => l.link) ? [LINK] : [])]) : (`0x${'0'.repeat(511)}1` as `0x${string}`) // nonzero, no match
     this.blocks.push({ number, hash, parentHash, timestamp: 1_000 + number * 2, logs, bloom })
   }
 
@@ -74,7 +78,7 @@ export class MockChain {
   /** Ground truth totals from the canonical chain. */
   totals(address: string = COUNTER): Map<string, bigint> {
     const t = new Map<string, bigint>()
-    for (const b of this.blocks) for (const l of b.logs) if ((l.address ?? COUNTER) === address) t.set(l.who.toLowerCase(), (t.get(l.who.toLowerCase()) ?? 0n) + l.amount)
+    for (const b of this.blocks) for (const l of b.logs) if ((l.address ?? COUNTER) === address && !l.link) t.set(l.who.toLowerCase(), (t.get(l.who.toLowerCase()) ?? 0n) + l.amount)
     return t
   }
 
@@ -89,7 +93,7 @@ export class MockChain {
   }
   private rawLogs(b: Block) {
     return b.logs.map((l, i) => ({
-      address: l.address ?? COUNTER, topics: [INC, pad(l.who)], data: encodeAbiParameters([{ type: 'uint256' }], [l.amount]),
+      address: l.address ?? COUNTER, topics: l.link ? [LINK, pad(l.who)] : [INC, pad(l.who)], data: l.link ? '0x' : encodeAbiParameters([{ type: 'uint256' }], [l.amount]),
       blockNumber: toHex(b.number), blockHash: b.hash, transactionHash: keccak256(toHex(`tx${b.hash}`)), logIndex: toHex(i), removed: false,
     }))
   }
@@ -130,7 +134,8 @@ export class MockChain {
         if (!f.blockHash && Number(f.toBlock) - from + 1 > this.maxRange) {
           throw { code: -32602, message: `eth_getLogs is limited to a ${this.maxRange} block range` }
         }
-        const out = logs.filter((l) => addrs.includes(l.address))
+        const t0 = f.topics?.[0] === undefined || f.topics[0] === null ? undefined : [f.topics[0]].flat()
+        const out = logs.filter((l) => addrs.includes(l.address) && (!t0 || t0.includes(l.topics[0])))
         if (!f.blockHash && out.length > this.maxLogs) {
           const end = Number(out[this.maxLogs - 1]!.blockNumber)
           throw { code: -32602, message: `Query returned more than ${this.maxLogs} results. Try with this block range [${toHex(from)}, ${toHex(Math.max(from, end - 1))}].` }

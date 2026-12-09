@@ -3,6 +3,7 @@
  * Each `@ts-expect-error` must be an error, so a typing regression fails the typecheck.
  */
 import { Kysely } from 'kysely'
+import { parseAbi } from 'viem'
 
 import { createIndexer, type Database, IndexerPlugin, type Insert, type Row, t, table } from '../src/index.ts'
 import { COUNTER, counterAbi } from './mock-chain.ts'
@@ -62,6 +63,55 @@ ix.on('C:Inc', async ({ event, db, client, chain }) => {
 ix.on('C:Nope', () => {})
 // @ts-expect-error unknown contract
 ix.on('D:Inc', () => {})
+
+// Factories pointing at a contract (recursive when it names itself), fixed addresses, or both
+const registryAbi = parseAbi(['event Link(address indexed child)', 'event Inc(address indexed who, uint256 amount)'])
+const recursive = createIndexer({
+  chains: { a: { id: 1, rpc: 'http://x' }, b: { id: 2, rpc: 'http://y' } },
+  database: ':memory:',
+  schema,
+  contracts: {
+    Registry: { abi: registryAbi, chain: 'a', address: [COUNTER, COUNTER], startBlock: 0, factory: { contract: 'Registry', event: registryAbi[0], parameter: 'child', history: 'full' } },
+    Leaf: { abi: counterAbi, chain: 'a', startBlock: 0, factory: { contract: 'Registry', address: [COUNTER], event: registryAbi[0], parameter: 'child' } },
+    Multi: { abi: counterAbi, chain: { a: { startBlock: 0, factory: { address: COUNTER, event: registryAbi[0], parameter: 'child', history: 'fromDiscovery' } } } },
+  },
+})
+recursive.on('Registry:Link', ({ event }) => event.args.child)
+createIndexer({
+  chains: { a: { id: 1, rpc: 'http://x' } },
+  database: ':memory:',
+  schema,
+  // @ts-expect-error factory.contract must name a contract of this config
+  contracts: { Registry: { abi: registryAbi, chain: 'a', address: COUNTER, startBlock: 0, factory: { contract: 'Registr', event: registryAbi[0], parameter: 'child' } } },
+})
+createIndexer({
+  chains: { a: { id: 1, rpc: 'http://x' } },
+  database: ':memory:',
+  schema,
+  // @ts-expect-error factory.contract must name a contract of this config (multi-chain form)
+  contracts: { Registry: { abi: registryAbi, chain: { a: { address: COUNTER, startBlock: 0, factory: { contract: 'Nope', event: registryAbi[0], parameter: 'child' } } } } },
+})
+createIndexer({
+  chains: { a: { id: 1, rpc: 'http://x' } },
+  database: ':memory:',
+  schema,
+  // @ts-expect-error parameter must still name an input of the event with factory.contract
+  contracts: { Registry: { abi: registryAbi, chain: 'a', address: COUNTER, startBlock: 0, factory: { contract: 'Registry', event: registryAbi[0], parameter: 'subregistry' } } },
+})
+createIndexer({
+  chains: { a: { id: 1, rpc: 'http://x' } },
+  database: ':memory:',
+  schema,
+  // @ts-expect-error a factory needs an address or a contract
+  contracts: { Registry: { abi: registryAbi, chain: 'a', address: COUNTER, startBlock: 0, factory: { event: registryAbi[0], parameter: 'child' } } },
+})
+createIndexer({
+  chains: { a: { id: 1, rpc: 'http://x' } },
+  database: ':memory:',
+  schema,
+  // @ts-expect-error unknown history mode
+  contracts: { Registry: { abi: registryAbi, chain: 'a', address: COUNTER, startBlock: 0, factory: { contract: 'Registry', event: registryAbi[0], parameter: 'child', history: 'all' } } },
+})
 
 // Reader types (in-process and standalone Kysely)
 async function reads() {
