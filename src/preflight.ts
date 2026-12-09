@@ -19,7 +19,7 @@
  * check (wrong chain, pruned) is an error: it would serve wrong data. If no endpoint is usable,
  * preflight throws a PreflightError. Returns the endpoints that passed.
  */
-import { HttpRpc, RpcError, RpcUnavailableError, hex, redact } from './rpc.ts'
+import { HttpRpc, RpcError, RpcTransportError, RpcUnavailableError, hex, redact } from './rpc.ts'
 
 export class PreflightError extends Error {}
 
@@ -40,7 +40,8 @@ export async function preflight(opts: {
       await check(url, opts)
       ok.push(url)
     } catch (e) {
-      if (e instanceof PreflightError) throw e
+      // Only "can't reach it / it rejects us" skips an endpoint; anything else is a real failure.
+      if (!(e instanceof RpcTransportError)) throw e
       // An exhausted retry already names the endpoint; keep just its error.
       const msg = `${redact(url)}: ${e instanceof RpcUnavailableError ? e.errors.map((x) => x.message).join('; ') : (e as Error).message}`
       unusable.push(msg)
@@ -52,7 +53,8 @@ export async function preflight(opts: {
 }
 
 async function check(url: string, opts: { chainId: number; startBlock: bigint; addresses: string[]; log: (msg: string) => void }) {
-  const rpc = new HttpRpc({ urls: [url], retries: 2, maxBatchSize: 1 })
+  // A few seconds of retries, so a brief blip doesn't drop a good endpoint for the whole run.
+  const rpc = new HttpRpc({ urls: [url], retries: 4, maxBatchSize: 1 })
   const name = redact(url)
   const chainId = Number(await rpc.request('eth_chainId', []))
   if (chainId !== opts.chainId) {
@@ -75,6 +77,7 @@ async function check(url: string, opts: { chainId: number; startBlock: bigint; a
   try {
     nonceAtBlock = await rpc.request<string>('eth_getTransactionCount', [tx.from, block.number])
   } catch (e) {
+    if (e instanceof RpcTransportError) throw e
     throw new PreflightError(
       `${name}: not an archive node. Historical state at block ${n} unavailable: ${(e as Error).message}`,
     )
@@ -93,6 +96,7 @@ async function check(url: string, opts: { chainId: number; startBlock: bigint; a
     try {
       logs = await rpc.request('eth_getLogs', [{ fromBlock: hex(receipt.blockNumber), toBlock: hex(receipt.blockNumber) }])
     } catch (e) {
+      if (e instanceof RpcTransportError) throw e
       throw new PreflightError(`${name}: historical logs unavailable at block ${receipt.blockNumber}: ${(e as Error).message}`)
     }
     const found = logs.some((l) => l.transactionHash === receipt.txHash)
@@ -150,7 +154,10 @@ async function findReceiptWithLogs(rpc: HttpRpc, block: Block, name: string) {
       if (r instanceof RpcError || r === null) throw new PreflightError(`${name}: receipt for ${txs[j]!.hash} unavailable (pruned history?)`)
       if (r.logs.length > 0) return { txHash: r.transactionHash, blockNumber: BigInt(r.blockNumber), logCount: r.logs.length }
     }
-    const next: Block | null = await rpc.request<Block | null>('eth_getBlockByNumber', [hex(BigInt(blk.number) + 1n), true]).catch(() => null)
+    const next: Block | null = await rpc.request<Block | null>('eth_getBlockByNumber', [hex(BigInt(blk.number) + 1n), true]).catch((e) => {
+      if (e instanceof RpcTransportError) throw e
+      return null
+    })
     blk = next
   }
   return undefined

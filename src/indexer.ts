@@ -34,7 +34,7 @@ import {
 import { bloomMayMatch } from './bloom.ts'
 import { Mutex, isPostgresUrl, type PgPoolOptions } from './dialects.ts'
 import { preflight, redact } from './preflight.ts'
-import { type HeadProbe, HeadWatcher, HttpRpc, type RawHeader, RpcError, RpcUnavailableError, hex, sleep } from './rpc.ts'
+import { type HeadProbe, HeadWatcher, HttpRpc, type RawHeader, RpcError, RpcTransportError, RpcUnavailableError, hex, sleep } from './rpc.ts'
 import type { Database, Schema } from './schema.ts'
 import { type Db, LeaseLostError, type LogRow, Store } from './store.ts'
 
@@ -480,7 +480,8 @@ class ChainSync {
   }
 
   private fatal(e: Error) {
-    if (this.phase === 'failed') return
+    // A shutdown cuts outages short; that's not a failure.
+    if (this.phase === 'failed' || this.stopped) return
     this.lastError = e.message
     this.phase = 'failed'
     this.log(`fatal: ${e.message}`)
@@ -494,6 +495,8 @@ class ChainSync {
 
   stop() {
     if (this.phase !== 'failed') this.phase = 'stopped'
+    // Requests riding out an RPC outage give up now instead of holding stop() for minutes.
+    this.rpc.stopWaiting()
     this.watcher?.stop()
     this.stopStatusLog()
   }
@@ -528,7 +531,11 @@ class ChainSync {
   private async fetchFinalized(): Promise<bigint> {
     const f = this.cfg.finality ?? 'finalized'
     if (f === 'finalized') {
-      const b = await this.rpc.request<RawHeader | null>('eth_getBlockByNumber', ['finalized', false]).catch(() => null)
+      // Only a rejected tag means "unsupported"; an unreachable endpoint is not a reason to fall back.
+      const b = await this.rpc.request<RawHeader | null>('eth_getBlockByNumber', ['finalized', false]).catch((e) => {
+        if (e instanceof RpcTransportError) throw e
+        return null
+      })
       if (b) return BigInt(b.number)
       this.log('`finalized` tag unsupported; falling back to 64 confirmations')
     }
@@ -1209,8 +1216,8 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
   private server?: ReturnType<typeof Bun.serve>
   private settle!: { resolve: () => void; reject: (e: Error) => void }
   /**
-   * Settles when indexing ends: resolves after stop() or close(), rejects with the error that made
-   * the indexer fail. start() resolves once the indexer is live, so errors after that (every RPC
+   * Settles when indexing ends: resolves after stop() or close() (also needed after a stopAtBlock run),
+   * rejects with the error that made the indexer fail. start() resolves once the indexer is live, so errors after that (every RPC
    * endpoint down for 5 minutes, a reorg deeper than finality, a lost lease) only reach the process
    * through here. To exit on them: `indexer.done.catch((e) => { console.error(e.message); process.exit(1) })`.
    */
@@ -1346,9 +1353,12 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
     for (const c of Object.values(this.chains)) c.stop()
     this.server?.stop(true)
     // Let in-flight chunks finish (or fail) before giving up the lease.
-    await Promise.all(Object.values(this.chains).map((c) => c.idle()))
-    await this._store?.release()
-    this.settle.resolve()
+    try {
+      await Promise.all(Object.values(this.chains).map((c) => c.idle()))
+      await this._store?.release()
+    } finally {
+      this.settle.resolve()
+    }
   }
   /** stop() and close the database connection. Call on SIGTERM. */
   async close() {

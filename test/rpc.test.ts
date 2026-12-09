@@ -124,3 +124,76 @@ test('an outage is ridden out up to outageMs, then RpcUnavailableError', async (
     s.stop()
   }
 }, 20_000)
+
+const err = (code: number, message: string, status = 200) => (r: any) => ({ status, body: { jsonrpc: '2.0', id: r?.id ?? null, error: { code, message } } })
+
+test('request errors with endpoint-ish codes stay with the caller (range limits, too many results)', async () => {
+  for (const handle of [err(-32600, 'eth_getLogs is limited to a 10,000 block range'), err(-32005, 'query returned more than 10000 results')]) {
+    const a = server(handle)
+    const b = server()
+    const rpc = new HttpRpc({ urls: [a.url, b.url], retries: 2 })
+    try {
+      const e = await rpc.request('eth_getLogs', [{}]).catch((x) => x)
+      expect(e).toBeInstanceOf(RpcError)
+      expect(a.hits).toHaveLength(1)
+      expect(b.hits).toHaveLength(0)
+    } finally {
+      a.stop()
+      b.stop()
+    }
+  }
+})
+
+test('every endpoint is tried before giving up, even beyond the retry budget', async () => {
+  const dead = [server(inactive), server(inactive), server(inactive)]
+  const good = server()
+  const rpc = new HttpRpc({ urls: [...dead.map((d) => d.url), good.url], retries: 1 })
+  try {
+    expect(await rpc.request('eth_chainId', [])).toBe('0x1')
+  } finally {
+    for (const s of [...dead, good]) s.stop()
+  }
+})
+
+test('a rate-limited endpoint fails over; rate limits everywhere count as an outage', async () => {
+  const limited = server(err(429, 'Your app has exceeded its compute units per second capacity', 429))
+  const good = server()
+  const rpc = new HttpRpc({ urls: [limited.url, good.url], retries: 1 })
+  try {
+    expect(await rpc.request('eth_chainId', [])).toBe('0x1')
+    const only = new HttpRpc({ urls: [limited.url], retries: 0 })
+    const e = await only.request('eth_chainId', []).catch((x) => x)
+    expect(e).toBeInstanceOf(RpcUnavailableError)
+    expect(e.message).toContain('compute units')
+  } finally {
+    limited.stop()
+    good.stop()
+  }
+}, 20_000)
+
+test('a bare string error body keeps its message', async () => {
+  const s = server(() => ({ status: 401, body: { jsonrpc: '2.0', id: null, error: 'Unauthorized' } }))
+  try {
+    const e = await new HttpRpc({ urls: [s.url], retries: 0 }).request('eth_chainId', []).catch((x) => x)
+    expect(e.message).toContain('Unauthorized')
+  } finally {
+    s.stop()
+  }
+})
+
+test('stopWaiting() cuts a ridden-out outage short', async () => {
+  let down = false
+  const s = server((r) => (down ? inactive(r) : undefined))
+  const rpc = new HttpRpc({ urls: [s.url], retries: 1, outageMs: 60_000 })
+  try {
+    await rpc.request('eth_chainId', [])
+    down = true
+    const t0 = Date.now()
+    const p = rpc.request('eth_chainId', []).catch((x) => x)
+    setTimeout(() => rpc.stopWaiting(), 500)
+    expect(await p).toBeInstanceOf(RpcUnavailableError)
+    expect(Date.now() - t0).toBeLessThan(15_000)
+  } finally {
+    s.stop()
+  }
+}, 20_000)

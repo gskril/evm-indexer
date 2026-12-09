@@ -19,11 +19,18 @@ export class RpcError extends Error {
 }
 
 /**
- * Every endpoint kept failing (transport errors, or provider/account errors such as a deactivated
- * app or bad API key) and nothing succeeded for the client's outage window. The message lists each
- * endpoint (redacted) with its last error.
+ * The endpoint couldn't serve the request at all: network failure, timeout, a non-JSON or error
+ * HTTP response, or a provider/account rejection (deactivated app, bad API key, quota). Not a
+ * verdict on the request itself (that is an RpcError).
  */
-export class RpcUnavailableError extends Error {
+export class RpcTransportError extends Error {}
+
+/**
+ * Every endpoint kept failing (transport errors, provider/account errors, or nothing but transient
+ * errors) and nothing succeeded for the client's outage window. The message lists each endpoint
+ * (redacted) with its last error.
+ */
+export class RpcUnavailableError extends RpcTransportError {
   constructor(
     message: string,
     /** The last error from each endpoint that was tried (urls redacted). */
@@ -88,7 +95,6 @@ function isEndpointError(e: RpcError, status: number) {
     status === 401 ||
     status === 402 ||
     status === 403 ||
-    e.code === -32600 ||
     /\binactive\b|unauthori[sz]ed|forbidden|authenticat|api[ _-]?key|invalid project|access denied|suspended|monthly|daily request|quota|billing|credits/i.test(e.message)
   )
 }
@@ -97,10 +103,13 @@ function isEndpointError(e: RpcError, status: number) {
 function isRateLimit(e: RpcError) {
   return e.code === 429 || e.code === -32005 || /rate limit|capacity|throughput|too many requests|exceeded its/i.test(e.message)
 }
-/** Errors that mean "this request is wrong / too big", not "the endpoint is down". */
+/**
+ * Errors that mean "this request is wrong / too big", not "the endpoint is down". Checked before the
+ * rate-limit heuristics: Infura answers a too-big eth_getLogs with -32005 "query returned more than
+ * 10000 results", and it has to be split, not retried.
+ */
 function isDeterministicError(e: RpcError) {
-  if (isRateLimit(e)) return false
-  return isRevert(e) || e.code === -32602 || /block range|response size|query returned more|log response size/i.test(e.message)
+  return isRevert(e) || e.code === -32602 || /block range|response size|query returned more|more than [\d,]+ results|log response size/i.test(e.message)
 }
 
 /** The body as text, or undefined (download aborted) once it exceeds `max` bytes. */
@@ -142,11 +151,14 @@ export class HttpRpc {
   private maxResponseBytes: number
   private waiters: (() => void)[] = []
   private outageMs: number
-  /** Sends any endpoint answered without a transport or endpoint error. */
+  /** Sends that got a usable answer (a result or a request error) from some endpoint. */
   private okCount = 0
-  /** When the current run of failures began, and the okCount it began at. */
+  /** When the current run of failures began, the okCount it began at, and the latest failure. */
   private downSince = 0
   private downAt = -1
+  private lastFailAt = 0
+  /** Set by stopWaiting(): no more riding out outages (shutdown). */
+  private noRideOut = false
 
   constructor(opts: HttpClientOptions) {
     if (opts.urls.length === 0) throw new Error('at least one RPC url required')
@@ -158,6 +170,11 @@ export class HttpRpc {
     this.maxInFlight = opts.maxInFlight ?? 8
     this.maxResponseBytes = opts.maxResponseBytes ?? 32 * 1024 * 1024
     this.outageMs = opts.outageMs ?? 0
+  }
+
+  /** Stop waiting out outages: requests in flight give up after their normal retries (call on shutdown). */
+  stopWaiting() {
+    this.noRideOut = true
   }
 
   /** Restrict requests to these endpoints (e.g. the ones that passed preflight). */
@@ -193,69 +210,98 @@ export class HttpRpc {
   }
 
   /**
-   * Send a batch. Transport failures and endpoint errors (dead key, inactive app, quota) rotate to the
-   * next endpoint. Items that fail transiently (rate limit, internal error) are retried on their own
-   * with backoff, so successful items aren't re-sent. Request errors (reverts, bad params, range too
-   * big) are returned as they are.
+   * Send a batch. Transport failures, endpoint errors (dead key, inactive app, quota) and responses
+   * with nothing but transient errors (every item rate limited / internal error) rotate to the next
+   * endpoint. When some items succeed, only the transiently failed ones are retried, on the same
+   * endpoint, so successful items aren't re-sent. Request errors (reverts, bad params, range too big)
+   * are returned as they are.
    *
-   * A request gives up after `retries` failed sends, unless nothing has succeeded anywhere since it
-   * started (after the client has worked before): then it keeps cycling through the endpoints until
-   * the outage is `outageMs` old. Giving up while every endpoint is failing throws RpcUnavailableError.
+   * A request gives up after `retries` failed sends (more for rate limits), unless nothing has
+   * succeeded anywhere since it started: then it first tries every endpoint, and, once the client
+   * has worked before, keeps cycling through them until the outage is `outageMs` old. Giving up
+   * while every endpoint is failing throws RpcUnavailableError.
    */
   private async sendWithFailover<T>(reqs: RpcRequest[], failFast = false): Promise<(T | RpcError)[]> {
+    const n = this.urls.length
     const okAtStart = this.okCount
     const out: (T | RpcError | undefined)[] = new Array(reqs.length)
     let pending = reqs.map((_, i) => i)
-    let lastErr: unknown
+    // This request's own rotation: other requests moving `preferred` don't make it skip an endpoint.
+    let cur = this.preferred % n
+    let lastErr: Error | undefined
     // Endpoint whose failure made this request move on (for the failover log).
     let failedIdx: number | undefined
     const lastByUrl = new Map<number, string>()
     for (let attempt = 0; ; attempt++) {
-      const idx = (this.preferred + (lastErr instanceof RpcError ? 0 : attempt)) % this.urls.length
+      const idx = cur
+      let failure: Error | undefined
+      let rateLimited = false
       await this.acquire()
       try {
         const res = await this.send<T>(this.urls[idx]!, pending.map((i) => reqs[i]!))
-        this.okCount++
         const retry: number[] = []
         res.forEach((r, j) => {
-          const i = pending[j]!
-          out[i] = r
-          if (r instanceof RpcError && !isDeterministicError(r)) retry.push(i)
+          if (r instanceof RpcError && !isDeterministicError(r)) retry.push(j)
         })
-        if (failedIdx !== undefined && failedIdx !== idx && this.preferred !== idx) {
-          const why = lastErr instanceof Error ? `: ${lastErr.message}` : ''
-          this.log?.(`rpc: now using ${redact(this.urls[idx]!)} (${redact(this.urls[failedIdx]!)} failed${why})`)
+        if (retry.length === res.length) {
+          // Nothing usable from this endpoint: treat it like it's down for this attempt.
+          const first = res[0] as RpcError
+          rateLimited = res.some((r) => isRateLimit(r as RpcError))
+          res.forEach((r, j) => (out[pending[j]!] = r))
+          failure = new RpcTransportError(`${first.message}${first.code !== undefined ? ` (code ${first.code})` : ''}`)
+        } else {
+          this.okCount++
+          res.forEach((r, j) => (out[pending[j]!] = r))
+          if (failedIdx !== undefined && failedIdx !== idx && this.preferred !== idx) {
+            const why = lastErr ? `: ${lastErr.message}` : ''
+            this.log?.(`rpc: now using ${redact(this.urls[idx]!)} (${redact(this.urls[failedIdx]!)} failed${why})`)
+          }
+          failedIdx = undefined
+          this.preferred = idx
+          if (retry.length === 0) return out as (T | RpcError)[]
+          // Rate limits get extra attempts; other transient errors get `retries`.
+          const items = retry.map((j) => res[j] as RpcError)
+          const limit = items.some(isRateLimit) ? this.retries + 4 : this.retries
+          if (attempt >= limit) return out as (T | RpcError)[]
+          pending = retry.map((j) => pending[j]!)
+          lastErr = items[0]
         }
-        failedIdx = undefined
-        this.preferred = idx
-        // Rate limits get extra attempts; other transient errors get `retries`.
-        const limit = retry.some((i) => isRateLimit(out[i] as RpcError)) ? this.retries + 4 : this.retries
-        if (retry.length === 0 || attempt >= limit) return out as (T | RpcError)[]
-        pending = retry
-        lastErr = out[retry[0]!]
       } catch (e) {
-        lastErr = e
+        failure = e instanceof RpcTransportError ? e : new RpcTransportError((e as Error).message, { cause: e })
+      } finally {
+        this.release()
+      }
+      if (failure) {
+        lastErr = failure
         failedIdx = idx
-        lastByUrl.set(idx, (e as Error).message)
+        lastByUrl.set(idx, failure.message)
         const now = Date.now()
-        if (this.downAt !== this.okCount) {
+        // A new run of failures: something succeeded since the last one, or it's long over.
+        if (this.downAt !== this.okCount || now - this.lastFailAt > this.timeoutMs + 15_000) {
           this.downSince = now
           this.downAt = this.okCount
         }
+        this.lastFailAt = now
         // Nothing has worked since this request started: the endpoints are down, not this request.
         const down = this.okCount === okAtStart
+        const limit = rateLimited ? this.retries + 4 : this.retries
+        // When down, every endpoint gets a try before the request gives up.
+        const swept = lastByUrl.size >= n
         // Ride out an outage only once the endpoints have worked at all; a client that never got an
         // answer (bad url or key at boot) fails fast.
-        const rideOut = !failFast && down && this.okCount > 0 && now - this.downSince < this.outageMs
-        if (attempt >= this.retries && !rideOut) {
-          if (!down) throw e
+        const rideOut = !failFast && !this.noRideOut && down && this.okCount > 0 && now - this.downSince < this.outageMs
+        if (attempt >= limit && !rideOut && (swept || !down || this.noRideOut)) {
+          if (!down) {
+            // Others are getting answers: report this request's own failure, as before.
+            if (out.every((o) => o !== undefined)) return out as (T | RpcError)[]
+            throw failure
+          }
           const secs = Math.round((now - this.downSince) / 1000)
           const errors = [...lastByUrl].sort(([a], [b]) => a - b).map(([i, m]) => ({ url: redact(this.urls[i] ?? '?'), message: m.slice(0, 300) }))
           const each = errors.map((x) => `${x.url}: ${x.message}`).join('; ')
           throw new RpcUnavailableError(`all RPC endpoints failing${secs ? ` for ${secs}s` : ''} (${reqs[0]!.method}): ${each}`, errors)
         }
-      } finally {
-        this.release()
+        cur = (idx + 1) % n
       }
       await sleep(backoff(attempt))
     }
@@ -287,11 +333,11 @@ export class HttpRpc {
     try {
       json = JSON.parse(text)
     } catch {
-      throw new Error(`HTTP ${res.status} from RPC: ${text.slice(0, 200)}`)
+      throw new RpcTransportError(`HTTP ${res.status} from RPC: ${text.slice(0, 200)}`)
     }
     // Some providers send JSON-RPC errors with a 4xx status; treat those as RPC errors.
     if (!res.ok && !(json && (json.error || Array.isArray(json)))) {
-      throw new Error(`HTTP ${res.status} from RPC: ${text.slice(0, 200)}`)
+      throw new RpcTransportError(`HTTP ${res.status} from RPC: ${text.slice(0, 200)}`)
     }
     // A single error object for a whole batch (e.g. an inactive app) applies to every item.
     if (!Array.isArray(json)) json = json?.error && body.length > 1 ? body.map((b) => ({ ...json, id: b.id })) : [json]
@@ -300,14 +346,16 @@ export class HttpRpc {
       const j = byId.get(b.id) ?? (json.length === 1 && body.length === 1 ? json[0] : undefined)
       if (!j) return new RpcError('missing response in batch', undefined, reqs[i]!.method)
       if (j.error) {
-        const key = `${reqs[i]!.method}: ${String(j.error.message).slice(0, 60)}`
+        // Some providers send a bare string: {"error":"Unauthorized"}.
+        const message = String(typeof j.error === 'string' ? j.error : (j.error.message ?? JSON.stringify(j.error)))
+        const key = `${reqs[i]!.method}: ${message.slice(0, 60)}`
         this.stats.errors[key] = (this.stats.errors[key] ?? 0) + 1
-        return new RpcError(j.error.message, j.error.code, reqs[i]!.method, j.error.data)
+        return new RpcError(message, typeof j.error === 'object' ? j.error.code : undefined, reqs[i]!.method, j.error.data)
       }
       return j.result as T
     })
     const bad = items.find((r): r is RpcError => r instanceof RpcError && isEndpointError(r, res.status))
-    if (bad) throw new Error(`endpoint rejected the request (HTTP ${res.status}${bad.code !== undefined ? `, code ${bad.code}` : ''}): ${bad.message}`)
+    if (bad) throw new RpcTransportError(`endpoint rejected the request (HTTP ${res.status}${bad.code !== undefined ? `, code ${bad.code}` : ''}): ${bad.message}`)
     return items
   }
 }
@@ -473,11 +521,12 @@ export class HeadWatcher {
     this.pollTimer = setInterval(() => this.pollOnce(), this.opts.pollingIntervalMs)
   }
 
-  private polling = false
-  private async pollOnce(): Promise<bigint | undefined> {
-    // While the RPC is failing a poll can take minutes; don't stack them up.
-    if (this.polling) return
-    this.polling = true
+  private polling?: Promise<bigint | undefined>
+  /** While the RPC is failing a poll can take minutes; callers share the one in flight instead of stacking up. */
+  private pollOnce(): Promise<bigint | undefined> {
+    return (this.polling ??= this.poll().finally(() => (this.polling = undefined)))
+  }
+  private async poll(): Promise<bigint | undefined> {
     try {
       const h = await this.http.request<RawHeader>('eth_getBlockByNumber', ['latest', false])
       if (h) this.deliver(h)
@@ -486,8 +535,6 @@ export class HeadWatcher {
       if (this.stopped) return
       this.opts.log(`poll failed: ${(e as Error).message}`)
       if (e instanceof RpcUnavailableError) this.opts.onUnavailable?.(e)
-    } finally {
-      this.polling = false
     }
   }
 }

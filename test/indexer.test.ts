@@ -245,6 +245,43 @@ test('every endpoint dead at boot fails fast with a readable PreflightError', as
   }
 })
 
+test('an endpoint that fails partway through preflight is skipped, not called "not an archive node"', async () => {
+  const c = chain(10, every3)
+  c.finalizedLag = 0
+  // Proxies to the mock chain but goes down for historical state lookups.
+  const flaky = Bun.serve({ port: 0, fetch: async (req) => {
+      const body: any = await req.json()
+      if (!Array.isArray(body) && body.method === 'eth_getTransactionCount') return new Response('bad gateway', { status: 502 })
+      return fetch(c.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    },
+  })
+  const logs: string[] = []
+  try {
+    const ix = indexer(c, { rpc: [`http://127.0.0.1:${flaky.port}/`, c.url], stopAtBlock: 10, log: (m: string) => logs.push(m) })
+    await ix.start()
+    expect(at(ix)).toBe(10n)
+    expect(logs.some((m) => m.includes('warning: skipping rpc') && m.includes('502'))).toBe(true)
+  } finally {
+    flaky.stop(true)
+  }
+}, 30_000)
+
+test('stop() during an RPC outage returns promptly and resolves done', async () => {
+  const c = chain(20, every3)
+  const ix = indexer(c, { ws: c.wsUrl, pollingIntervalMs: 60_000 })
+  await ix.start()
+  await until(() => ix.chain('local').headMode === 'ws')
+  // Heads keep arriving over the websocket while every HTTP request fails, so a head is stuck riding out the outage.
+  c.rpcDown = true
+  c.mine([{ who: A, amount: 5n }])
+  await Bun.sleep(1_500)
+  const t0 = Date.now()
+  await ix.stop()
+  expect(Date.now() - t0).toBeLessThan(20_000)
+  expect(await ix.done.then(() => 'resolved', () => 'rejected')).toBe('resolved')
+  c.rpcDown = false
+}, 40_000)
+
 test('preflight skips L2 system txs whose nonce never increments (Arbitrum 0x6a)', async () => {
   const c = chain(10, every3)
   c.arbitrumSystemTx = true
