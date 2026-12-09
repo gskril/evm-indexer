@@ -186,3 +186,49 @@ describe.skipIf(!PG)('postgres pool', () => {
     await db.destroy()
   }, 15_000)
 })
+
+test('indexed text, hex and json columns accept values too big for a Postgres btree', async () => {
+  const tokens = {
+    token: table(
+      { id: t.int().primaryKey(), chainId: t.int().notNull(), name: t.text(), data: t.hex(), meta: t.json<{ s: string }>() },
+      { indexes: [['name'], ['chainId', 'name'], ['chainId', 'data'], ['meta']] },
+    ),
+  }
+  const d = db()
+  const opts = { buildHash: 'b1', pgSchema: d.pgSchema, maxCacheRows: 0, keyFilterAfterMisses: 0, log: () => {} }
+  if (PG) {
+    // A table from an older version, with plain btree indexes under the original names.
+    const s0 = await Store.open(d.database, tokens, opts)
+    await s0.close()
+    const sql = new SQL(PG)
+    const rows = await sql.unsafe(`SELECT indexname FROM pg_indexes WHERE schemaname = '${d.pgSchema}' AND tablename LIKE 'token%' AND indexname LIKE '%_hash'`)
+    const phys = (rows[0].indexname as string).replace(/_(name|data|meta)_hash$/, '')
+    await sql.unsafe(`DROP INDEX ${rows.map((r: any) => `"${d.pgSchema}"."${r.indexname}"`).join(', ')}`)
+    await sql.unsafe(`DROP INDEX IF EXISTS "${d.pgSchema}"."${phys}_chainId"`)
+    for (const cols of [['name'], ['chainId', 'name'], ['meta']]) {
+      await sql.unsafe(`CREATE INDEX "${phys}_${cols.join('_')}" ON "${d.pgSchema}"."${phys}" (${cols.map((c) => `"${c}"`).join(', ')})`)
+    }
+    await sql.close()
+  }
+  const s = await Store.open(d.database, tokens, opts)
+  const long = 'x'.repeat(8000)
+  const data = `0x${'ab'.repeat(5000)}` as const
+  await unit(s as any, async () => {
+    await s.insert('token', { id: 1, chainId: 1, name: long, data, meta: { s: long } })
+  })
+  expect((await s.find('token', { id: 1 }))?.name).toBe(long)
+  await s.close()
+  if (PG) {
+    const sql = new SQL(PG)
+    const idx = await sql.unsafe(`SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = '${d.pgSchema}' AND tablename LIKE 'token%' ORDER BY indexname`)
+    await sql.close()
+    const defs: string[] = idx.map((r: any) => r.indexdef as string)
+    // No btree covers an unbounded column; each one has a single hash index.
+    for (const c of ['name', 'data', 'meta']) {
+      expect(defs.filter((x) => x.includes(`"${c}"`) || x.includes(`(${c})`)).every((x) => x.includes('USING hash'))).toBe(true)
+      expect(defs.filter((x) => x.includes('USING hash') && (x.includes(`"${c}"`) || x.includes(`(${c})`))).length).toBe(1)
+    }
+    // The mixed indexes share one btree over their bounded column.
+    expect(defs.filter((x) => x.endsWith('USING btree ("chainId")')).length).toBe(1)
+  }
+})
