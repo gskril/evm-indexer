@@ -1259,3 +1259,105 @@ test('factory config errors are reported at construction', () => {
   expect(mk({ contract: 'Nope', event: registryAbi[1], parameter: 'child' })).toThrow('factory contract Nope is not configured on chain a')
   expect(mk({ contract: 'R', event: registryAbi[1], parameter: 'child', history: 'all' })).toThrow("factory.history must be 'full' or 'fromDiscovery'")
 })
+
+test('a rebuild finds a grandchild linked by a child whose earliest link turns up in a later discovery round', async () => {
+  // ROOT links A at 2 and C at 9; A links C at 4 (earlier, found a round later). C links D at 6; D emits at 7.
+  const c = chain(12, logsAt({ 2: [link(ROOT, RA)], 4: [link(RA, RC)], 6: [link(RC, RD)], 7: [inc(RD, 7n)], 9: [link(ROOT, RC)], 10: [inc(RC, 10n)] }))
+  c.finalizedLag = 0
+  const db = sharedDb()
+  const ix1 = registryIndexer(c, { ...db, stopAtBlock: 12 })
+  await ix1.start()
+  expect(await amounts(ix1)).toEqual([7n, 10n])
+  await ix1.close()
+  const before = c.getLogsCalls.length
+  const ix2 = registryIndexer(c, { ...db, stopAtBlock: 12, version: '2' })
+  await ix2.start()
+  expect(c.getLogsCalls.slice(before).filter((f) => f.address)).toEqual([])
+  expect(await childSet(ix2, c)).toEqual([RA, RC, RD])
+  expect(await amounts(ix2)).toEqual([7n, 10n])
+})
+
+// ---------------------------------------------------------------- recursive factories: model check
+
+/** Seeded random registry trees (links, cycles, unlinks, multi-parent), checked against a model of the rules. */
+function randomTree(seed: number, blocks: number) {
+  let x = seed * 2654435761 % 2 ** 32 || 1
+  const rnd = (n: number) => { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; return x % n }
+  const nodes = [0, 1, 2, 3, 4, 5, 6, 7].map(reg)
+  let amount = 0n
+  const gen = (): MockLog[] => {
+    const out: MockLog[] = []
+    for (let k = rnd(4); k > 0; k--) {
+      const r = rnd(10)
+      if (r < 4) out.push(link(nodes[rnd(8)]!, r === 0 && rnd(3) === 0 ? '0x0000000000000000000000000000000000000000' : nodes[1 + rnd(7)]!))
+      else out.push(inc(nodes[rnd(8)]!, ++amount))
+    }
+    return out
+  }
+  const pre = Array.from({ length: blocks }, (_, i) => (i === 0 ? [] : gen()))
+  return { pre, gen }
+}
+/** The Inc amounts the rules say are indexed on chain `c`. */
+function expectedAmounts(c: MockChain, history: 'full' | 'fromDiscovery') {
+  const disc = new Map<string, number>([[ROOT, 0]])
+  const logs = c.blocks.flatMap((b) => b.logs.map((l) => ({ ...l, block: b.number })))
+  for (let changed = true; changed; ) {
+    changed = false
+    for (const l of logs) {
+      if (!l.link || l.who === '0x0000000000000000000000000000000000000000' || l.who === ROOT) continue
+      const p = disc.get(l.address!)
+      if (p === undefined || (history === 'fromDiscovery' && l.block < p)) continue
+      const b = history === 'full' ? 0 : l.block
+      if (!(disc.get(l.who)! <= b)) { disc.set(l.who, b); changed = true }
+    }
+  }
+  return logs.filter((l) => !l.link && disc.has(l.address!) && l.block >= disc.get(l.address!)!).map((l) => l.amount).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+}
+
+const MODEL_SEEDS = process.env.MODEL_SEEDS ? Number(process.env.MODEL_SEEDS) : 4
+for (const history of ['fromDiscovery', 'full'] as const) {
+  test(`recursive factory model (${history}): backfill, rebuild, restart and the tip with a reorg agree with the rules`, async () => {
+    for (let seed = 1; seed <= MODEL_SEEDS; seed++) {
+      const { pre, gen } = randomTree(seed, 24)
+      const ctx = `seed ${seed}`
+      // Backfill only, then a rebuild of the same data from the cache.
+      const c1 = chain(23, (i) => pre[i]!)
+      c1.finalizedLag = 0
+      const db = sharedDb()
+      const want1 = expectedAmounts(c1, history)
+      const ix1 = registryIndexer(c1, { ...db, stopAtBlock: 23, initialBlockRange: 3, maxBlockRange: 3 }, history)
+      await ix1.start()
+      expect([ctx, await amounts(ix1)]).toEqual([ctx, want1])
+      await ix1.close()
+      const ix2 = registryIndexer(c1, { ...db, stopAtBlock: 23, version: '2' }, history)
+      await ix2.start()
+      expect([ctx, await amounts(ix2)]).toEqual([ctx, want1])
+      await ix2.close()
+      // A restart midway, then the rest.
+      const db3 = sharedDb()
+      const ix3 = registryIndexer(c1, { ...db3, stopAtBlock: 9, initialBlockRange: 2, maxBlockRange: 2 }, history)
+      await ix3.start()
+      await ix3.close()
+      const ix4 = registryIndexer(c1, { ...db3, stopAtBlock: 23, initialBlockRange: 2, maxBlockRange: 2 }, history)
+      await ix4.start()
+      expect([ctx, await amounts(ix4)]).toEqual([ctx, want1])
+      await ix4.close()
+      // Live: backfill, catch-up and the tip, with a reorg at the tip.
+      const c2 = chain(16, (i) => pre[i]!)
+      c2.finalizedLag = 4
+      const ix5 = registryIndexer(c2, { initialBlockRange: 3, maxBlockRange: 3 }, history)
+      await ix5.start()
+      for (let i = 16; i < 24; i++) { c2.mine(pre[i]); await Bun.sleep(15) }
+      await until(() => at(ix5) === BigInt(c2.head()))
+      c2.reorg(3, [gen(), gen(), gen(), gen()])
+      await until(() => metrics(ix5).reorgs > 0 && at(ix5) === BigInt(c2.head()))
+      for (let i = 0; i < 3; i++) { c2.mine(gen()); await Bun.sleep(15) }
+      await until(() => at(ix5) === BigInt(c2.head()))
+      expect([ctx, await amounts(ix5)]).toEqual([ctx, expectedAmounts(c2, history)])
+      await ix5.close()
+      // Free connections and servers between seeds (afterEach only runs once per test).
+      indexers.splice(0)
+      chains.splice(0).forEach((x) => x.stop())
+    }
+  }, 120_000)
+}

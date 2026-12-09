@@ -267,6 +267,18 @@ type FactoryWatch = { spec: FactorySpec; from: bigint; parent?: string; after?: 
 /** A child whose earlier events are delivered late, right after `at`. */
 type LateChild = { address: string; contract: string; at: Pos; covFrom: bigint }
 type Child = { address: string; contract: string; block: bigint }
+/**
+ * The part of [max(w.from, boundary), to] a factory scan hasn't covered yet for watch `w`, and mark it
+ * covered. A watch's `from` can move earlier after it was scanned (a later round finds an earlier link
+ * for its address), so the span between the new and the old start is returned then.
+ */
+function unscanned(scanned: Map<FactoryWatch, bigint>, w: FactoryWatch, boundary: bigint, to: bigint): [bigint, bigint] | undefined {
+  const lo = w.from > boundary ? w.from : boundary
+  const prev = scanned.get(w)
+  const hi = prev === undefined || prev > to ? to : prev - 1n
+  if (prev === undefined || lo < prev) scanned.set(w, lo)
+  return lo <= hi ? [lo, hi] : undefined
+}
 type Filter = { key: string; address: string; topic: string; from: bigint; to: bigint }
 type FactoryPlacement = { addresses: string[]; contract?: string; event: AbiEvent; parameter: string; history: 'fromDiscovery' | 'full' }
 type Placement = { contract: string; abi: Abi; address: string[]; factory?: FactoryPlacement; startBlock: bigint; endBlock?: bigint; relativeStart: boolean }
@@ -1057,25 +1069,25 @@ class ChainSync {
     const rpc0 = this.totalRequests()
     const boundary = this.cursor + 1n
     const persist: Child[] = []
-    const scanned = new Set<FactoryWatch>()
+    const scanned = new Map<FactoryWatch, bigint>()
     let late = 0
     for (;;) {
-      const groups = new Map<bigint, { addresses: Set<string>; topics: Set<string> }>()
+      const groups = new Map<string, { lo: bigint; hi: bigint; addresses: Set<string>; topics: Set<string> }>()
       for (const [address, ws] of this.factories) {
         for (const w of ws) {
-          if (scanned.has(w)) continue
-          scanned.add(w)
-          const lo = w.from > boundary ? w.from : boundary
-          if (lo > to) continue
-          const g = groups.get(lo) ?? { addresses: new Set(), topics: new Set() }
+          const span = unscanned(scanned, w, boundary, to)
+          if (!span) continue
+          const [lo, hi] = span
+          const key = `${lo}-${hi}`
+          const g = groups.get(key) ?? { lo, hi, addresses: new Set(), topics: new Set() }
           g.addresses.add(address)
           g.topics.add(w.spec.selector)
-          groups.set(lo, g)
+          groups.set(key, g)
         }
       }
       if (groups.size === 0) break
       const logs: RawLog[] = []
-      for (const [lo, g] of groups) for (const l of await this.getLogs(lo, to, [...g.addresses], [...g.topics])) logs.push(l)
+      for (const g of groups.values()) for (const l of await this.getLogs(g.lo, g.hi, [...g.addresses], [...g.topics])) logs.push(l)
       for (const k of this.registerChildren(sortLogs(logs), boundary, persist)) {
         this.pendingLate.push(k)
         late++
@@ -1423,20 +1435,20 @@ class ChainSync {
     // their gaps too, until no new children appear (recursive factories).
     const boundary = this.cursor + 1n
     const persist: Child[] = []
-    const scanned = new Set<FactoryWatch>()
+    const scanned = new Map<FactoryWatch, bigint>()
     for (;;) {
       await this.fillGaps(X)
       const logs: RawLog[] = []
+      let any = false
       for (const [address, ws] of this.factories) {
         for (const w of ws) {
-          if (scanned.has(w)) continue
-          scanned.add(w)
-          const lo = w.from > boundary ? w.from : boundary
-          if (lo > X) continue
-          for (const r of await this.store.logsByAddress(this.id, address, lo, X)) if (r.topics[0] === w.spec.selector) logs.push(rowToLog(r))
+          const span = unscanned(scanned, w, boundary, X)
+          if (!span) continue
+          any = true
+          for (const r of await this.store.logsByAddress(this.id, address, span[0], span[1])) if (r.topics[0] === w.spec.selector) logs.push(rowToLog(r))
         }
       }
-      if (logs.length === 0) break
+      if (!any) break
       for (const k of this.registerChildren(sortLogs(logs), boundary, persist)) this.pendingLate.push(k)
     }
     await this.store.putChildren(this.id, persist)

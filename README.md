@@ -312,7 +312,7 @@ Railway setup for Postgres:
 - a websocket drop with HTTP fallback, and a silent websocket
 - new builds replaying from the cache without log fetches, while old views keep serving
 - an added contract fetching only its own span, and rollback to a kept build
-- recursive factories: a 4-level chain over backfill, catch-up and tip; a whole chain created in one block; cycles and duplicate links; `history: 'full'` in chain order during backfill, at the link for children found at the tip or after a restart; a reorg dropping linked children and their writes; a rebuild of the tree with no log requests
+- recursive factories: a 4-level chain over backfill, catch-up and tip; a whole chain created in one block; cycles and duplicate links; `history: 'full'` in chain order during backfill, at the link for children found at the tip or after a restart; a reorg dropping linked children and their writes; a rebuild of the tree with no log requests; seeded random trees (cycles, unlinks, several parents) checked against the rules over backfill, rebuild, restart and a reorg at the tip
 - `/health`, `/ready` and `/status`
 - the same build started while the old process still runs: separate tables, the newest process takes the views, and the old one never takes them back
 - a reorg seen by one of two processes: only its own tables are reverted, and the shared cache holds finalized logs only
