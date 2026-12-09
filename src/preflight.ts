@@ -13,8 +13,13 @@
  * - historical LOGS are available. Some nodes prune old receipts and logs
  *   (EIP-4444 history expiry). We take a receipt with logs from that same era
  *   and require eth_getLogs over that block to return those logs.
+ *
+ * An endpoint that can't be reached or rejects requests (bad API key, inactive app, quota) is
+ * skipped with a warning, and the indexer runs on the others. A reachable endpoint that fails a
+ * check (wrong chain, pruned) is an error: it would serve wrong data. If no endpoint is usable,
+ * preflight throws a PreflightError. Returns the endpoints that passed.
  */
-import { HttpRpc, RpcError, hex, redact } from './rpc.ts'
+import { HttpRpc, RpcError, RpcUnavailableError, hex, redact } from './rpc.ts'
 
 export class PreflightError extends Error {}
 
@@ -27,63 +32,80 @@ export async function preflight(opts: {
   startBlock: bigint
   addresses: string[]
   log: (msg: string) => void
-}) {
+}): Promise<string[]> {
+  const ok: string[] = []
+  const unusable: string[] = []
   for (const url of opts.urls) {
-    const rpc = new HttpRpc({ urls: [url], retries: 2, maxBatchSize: 1 })
-    const name = redact(url)
-    const chainId = Number(await rpc.request('eth_chainId', []))
-    if (chainId !== opts.chainId) {
-      throw new PreflightError(`${name}: chain id ${chainId}, expected ${opts.chainId}`)
-    }
-
-    // Config sanity: every static address must have code today.
-    const codes = await rpc.batch<string>(opts.addresses.map((a) => ({ method: 'eth_getCode', params: [a, 'latest'] })))
-    codes.forEach((c, i) => {
-      if (c instanceof RpcError || c === '0x') {
-        throw new PreflightError(`${name}: no contract code at ${opts.addresses[i]} on chain ${opts.chainId}`)
-      }
-    })
-
-    const { block, tx } = await findBlockWithTx(rpc, opts.startBlock, name)
-    const n = Number(block.number)
-
-    // State check.
-    let nonceAtBlock: string
     try {
-      nonceAtBlock = await rpc.request<string>('eth_getTransactionCount', [tx.from, block.number])
+      await check(url, opts)
+      ok.push(url)
     } catch (e) {
-      throw new PreflightError(
-        `${name}: not an archive node. Historical state at block ${n} unavailable: ${(e as Error).message}`,
-      )
+      if (e instanceof PreflightError) throw e
+      // An exhausted retry already names the endpoint; keep just its error.
+      const msg = `${redact(url)}: ${e instanceof RpcUnavailableError ? e.errors.map((x) => x.message).join('; ') : (e as Error).message}`
+      unusable.push(msg)
+      opts.log(`warning: skipping rpc ${msg}`)
     }
-    if (BigInt(nonceAtBlock) <= BigInt(tx.nonce)) {
-      throw new PreflightError(
-        `${name}: not an archive node. It reported nonce ${BigInt(nonceAtBlock)} for ${tx.from} at block ${n}, ` +
-          `but that account sent a tx with nonce ${BigInt(tx.nonce)} in that block (empty/stale state returned)`,
-      )
-    }
-
-    // History (logs) check.
-    const receipt = await findReceiptWithLogs(rpc, block, name)
-    if (receipt) {
-      let logs: any[]
-      try {
-        logs = await rpc.request('eth_getLogs', [{ fromBlock: hex(receipt.blockNumber), toBlock: hex(receipt.blockNumber) }])
-      } catch (e) {
-        throw new PreflightError(`${name}: historical logs unavailable at block ${receipt.blockNumber}: ${(e as Error).message}`)
-      }
-      const found = logs.some((l) => l.transactionHash === receipt.txHash)
-      if (!found) {
-        throw new PreflightError(
-          `${name}: eth_getLogs returned ${logs.length} logs for block ${receipt.blockNumber} but missed tx ${receipt.txHash} ` +
-            `which has ${receipt.logCount} logs in its receipt (pruned log history?)`,
-        )
-      }
-    } else {
-      opts.log(`${name}: no receipts with logs near block ${n}; log-history check skipped`)
-    }
-    opts.log(`preflight ok: ${name} (chain ${chainId}, archive state + logs at block ${n})`)
   }
+  if (ok.length === 0) throw new PreflightError(`no usable RPC endpoint for chain ${opts.chainId}: ${unusable.join('; ')}`)
+  return ok
+}
+
+async function check(url: string, opts: { chainId: number; startBlock: bigint; addresses: string[]; log: (msg: string) => void }) {
+  const rpc = new HttpRpc({ urls: [url], retries: 2, maxBatchSize: 1 })
+  const name = redact(url)
+  const chainId = Number(await rpc.request('eth_chainId', []))
+  if (chainId !== opts.chainId) {
+    throw new PreflightError(`${name}: chain id ${chainId}, expected ${opts.chainId}`)
+  }
+
+  // Config sanity: every static address must have code today.
+  const codes = await rpc.batch<string>(opts.addresses.map((a) => ({ method: 'eth_getCode', params: [a, 'latest'] })))
+  codes.forEach((c, i) => {
+    if (c instanceof RpcError || c === '0x') {
+      throw new PreflightError(`${name}: no contract code at ${opts.addresses[i]} on chain ${opts.chainId}`)
+    }
+  })
+
+  const { block, tx } = await findBlockWithTx(rpc, opts.startBlock, name)
+  const n = Number(block.number)
+
+  // State check.
+  let nonceAtBlock: string
+  try {
+    nonceAtBlock = await rpc.request<string>('eth_getTransactionCount', [tx.from, block.number])
+  } catch (e) {
+    throw new PreflightError(
+      `${name}: not an archive node. Historical state at block ${n} unavailable: ${(e as Error).message}`,
+    )
+  }
+  if (BigInt(nonceAtBlock) <= BigInt(tx.nonce)) {
+    throw new PreflightError(
+      `${name}: not an archive node. It reported nonce ${BigInt(nonceAtBlock)} for ${tx.from} at block ${n}, ` +
+        `but that account sent a tx with nonce ${BigInt(tx.nonce)} in that block (empty/stale state returned)`,
+    )
+  }
+
+  // History (logs) check.
+  const receipt = await findReceiptWithLogs(rpc, block, name)
+  if (receipt) {
+    let logs: any[]
+    try {
+      logs = await rpc.request('eth_getLogs', [{ fromBlock: hex(receipt.blockNumber), toBlock: hex(receipt.blockNumber) }])
+    } catch (e) {
+      throw new PreflightError(`${name}: historical logs unavailable at block ${receipt.blockNumber}: ${(e as Error).message}`)
+    }
+    const found = logs.some((l) => l.transactionHash === receipt.txHash)
+    if (!found) {
+      throw new PreflightError(
+        `${name}: eth_getLogs returned ${logs.length} logs for block ${receipt.blockNumber} but missed tx ${receipt.txHash} ` +
+          `which has ${receipt.logCount} logs in its receipt (pruned log history?)`,
+      )
+    }
+  } else {
+    opts.log(`${name}: no receipts with logs near block ${n}; log-history check skipped`)
+  }
+  opts.log(`preflight ok: ${name} (chain ${chainId}, archive state + logs at block ${n})`)
 }
 
 /**

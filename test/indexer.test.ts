@@ -42,7 +42,7 @@ const schema = {
   totals: table({ who: t.hex().primaryKey(), total: t.bigint().notNull() }),
   incs: table({ id: t.text().primaryKey(), who: t.hex().notNull(), amount: t.bigint().notNull(), block: t.bigint().notNull() }),
 }
-const CHAIN_KEYS = new Set(['ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'statusLogIntervalMs', 'initialBlockRange', 'maxChunkLogs', 'maxResponseBytes', 'concurrency', 'tipDistance', 'finality', 'useBloom'])
+const CHAIN_KEYS = new Set(['rpc', 'ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'statusLogIntervalMs', 'initialBlockRange', 'maxChunkLogs', 'maxResponseBytes', 'concurrency', 'tipDistance', 'finality', 'useBloom'])
 function split(opts: Record<string, any>) {
   const chainOpts: Record<string, any> = {}
   const rest: Record<string, any> = {}
@@ -201,6 +201,48 @@ test('non-archive node is rejected before indexing', async () => {
   const c = chain(10)
   c.archive = false
   await expect(indexer(c).start()).rejects.toBeInstanceOf(PreflightError)
+})
+
+/** An RPC whose provider account is dead: every request gets Alchemy's "App is inactive". */
+function inactiveRpc() {
+  const s = Bun.serve({ port: 0, fetch: async (req) => {
+      const body: any = await req.json()
+      return Response.json({ jsonrpc: '2.0', id: Array.isArray(body) ? null : body.id, error: { code: -32600, message: 'App is inactive. Please create a new app' } }, { status: 401 })
+    },
+  })
+  return { url: `http://127.0.0.1:${s.port}/v2/abcdefghijklmnop1234`, stop: () => s.stop(true) }
+}
+
+test('a dead endpoint (inactive app) is skipped at boot when another one works', async () => {
+  const c = chain(10, every3)
+  c.finalizedLag = 0
+  const dead = inactiveRpc()
+  const logs: string[] = []
+  try {
+    const ix = indexer(c, { rpc: [dead.url, c.url], stopAtBlock: 10, log: (m: string) => logs.push(m) })
+    await ix.start()
+    expect(at(ix)).toBe(10n)
+    expect(logs.some((m) => m.includes('warning: skipping rpc') && m.includes('App is inactive') && !m.includes('abcdefghijklmnop1234'))).toBe(true)
+  } finally {
+    dead.stop()
+  }
+})
+
+test('every endpoint dead at boot fails fast with a readable PreflightError', async () => {
+  const c = chain(10)
+  const dead = inactiveRpc()
+  try {
+    const ix = indexer(c, { rpc: [dead.url] })
+    const t0 = Date.now()
+    const err = await ix.start().catch((e) => e)
+    expect(Date.now() - t0).toBeLessThan(10_000)
+    expect(err).toBeInstanceOf(PreflightError)
+    expect(err.message).toBe(`no usable RPC endpoint for chain ${c.chainId}: http://127.0.0.1:${new URL(dead.url).port}/v2/***: endpoint rejected the request (HTTP 401, code -32600): App is inactive. Please create a new app`)
+    // done reports the same failure.
+    expect(await ix.done.catch((e) => e)).toBe(err)
+  } finally {
+    dead.stop()
+  }
 })
 
 test('preflight skips L2 system txs whose nonce never increments (Arbitrum 0x6a)', async () => {

@@ -34,7 +34,7 @@ import {
 import { bloomMayMatch } from './bloom.ts'
 import { Mutex, isPostgresUrl, type PgPoolOptions } from './dialects.ts'
 import { preflight, redact } from './preflight.ts'
-import { type HeadProbe, HeadWatcher, HttpRpc, type RawHeader, RpcError, hex, sleep } from './rpc.ts'
+import { type HeadProbe, HeadWatcher, HttpRpc, type RawHeader, RpcError, RpcUnavailableError, hex, sleep } from './rpc.ts'
 import type { Database, Schema } from './schema.ts'
 import { type Db, LeaseLostError, type LogRow, Store } from './store.ts'
 
@@ -190,6 +190,8 @@ export type IndexerStatus = {
 
 /** After a dense eth_getLogs response, later requests are sized for about this many logs. */
 const TARGET_LOGS_PER_REQUEST = 10_000
+/** How long every RPC endpoint may fail (nothing succeeding) before the indexer gives up. */
+const RPC_OUTAGE_MS = 5 * 60_000
 
 type RawLog = {
   address: string
@@ -262,7 +264,7 @@ class ChainSync {
     this.cfg = { maxBlockRange: 100_000, initialBlockRange: 10_000, concurrency: 4, maxChunkLogs: 5_000, tipDistance: 10, pollingIntervalMs: 2_000, useBloom: true, ...config }
     this.id = config.id
     this.rangeEstimate = this.cfg.initialBlockRange
-    this.rpc = new HttpRpc({ urls: Array.isArray(config.rpc) ? config.rpc : [config.rpc], maxResponseBytes: config.maxResponseBytes ?? 8 * 1024 * 1024, log: (m) => this.log(m) })
+    this.rpc = new HttpRpc({ urls: Array.isArray(config.rpc) ? config.rpc : [config.rpc], maxResponseBytes: config.maxResponseBytes ?? 8 * 1024 * 1024, outageMs: RPC_OUTAGE_MS, log: (m) => this.log(m) })
     this.placements = placements(ix.contracts, name)
     this.stopAt = config.stopAtBlock === undefined ? undefined : BigInt(config.stopAtBlock)
   }
@@ -389,7 +391,9 @@ class ChainSync {
     }
     const minStart = this.placements.reduce((m, p) => (p.startBlock < m ? p.startBlock : m), MAX_BLOCK)
     const staticAddrs = this.placements.flatMap((p) => [...p.address, ...(p.factory ? [p.factory.address] : [])])
-    await preflight({ urls: Array.isArray(this.cfg.rpc) ? this.cfg.rpc : [this.cfg.rpc], chainId: this.id, startBlock: minStart, addresses: staticAddrs, log: (m) => this.log(m) })
+    const urls = Array.isArray(this.cfg.rpc) ? this.cfg.rpc : [this.cfg.rpc]
+    // Endpoints that are down or reject requests (dead key, inactive app) are left out of this run.
+    this.rpc.useUrls(await preflight({ urls, chainId: this.id, startBlock: minStart, addresses: staticAddrs, log: (m) => this.log(m) }))
     await this.reloadSources()
     const stored = await this.store.cursor(this.id)
     this.setupBlock = minStart - 1n
@@ -434,6 +438,7 @@ class ChainSync {
       pollingIntervalMs: this.cfg.pollingIntervalMs,
       staleAfterMs: this.cfg.wsStaleAfterMs ?? 60_000,
       log: (m) => this.log(m),
+      onUnavailable: (e) => this.fatal(e),
     })
     this.watcher.start()
     this.startStatusLog()
@@ -472,6 +477,14 @@ class ChainSync {
       else this.log(`warning: no new head for ${dur} (${mode}) and the rpc head check failed (${r.message}) · at block ${now.cursor}`)
     }, ms)
     this.statusTimer.unref?.()
+  }
+
+  private fatal(e: Error) {
+    if (this.phase === 'failed') return
+    this.lastError = e.message
+    this.phase = 'failed'
+    this.log(`fatal: ${e.message}`)
+    this.ix.fail(e)
   }
 
   stopStatusLog() {
@@ -926,9 +939,8 @@ class ChainSync {
           // Children discovered on a range that didn't commit must not leak into the retry.
           await this.reloadSources().catch(() => {})
           this.log(`error at head ${BigInt(h.number)}: ${(e as Error).message}; will retry on next head`)
-          if (e instanceof LeaseLostError || /reorg deeper than finalized/.test(this.lastError)) {
-            this.phase = 'failed'
-            this.ix.fail(e as Error)
+          if (e instanceof LeaseLostError || e instanceof RpcUnavailableError || /reorg deeper than finalized/.test(this.lastError)) {
+            this.fatal(e as Error)
             return
           }
           await sleep(1000)
@@ -1195,8 +1207,19 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
   private published = false
   private publishing?: Promise<void>
   private server?: ReturnType<typeof Bun.serve>
+  private settle!: { resolve: () => void; reject: (e: Error) => void }
+  /**
+   * Settles when indexing ends: resolves after stop() or close(), rejects with the error that made
+   * the indexer fail. start() resolves once the indexer is live, so errors after that (every RPC
+   * endpoint down for 5 minutes, a reorg deeper than finality, a lost lease) only reach the process
+   * through here. To exit on them: `indexer.done.catch((e) => { console.error(e.message); process.exit(1) })`.
+   */
+  readonly done: Promise<void>
 
   constructor(config: IndexerConfig<S, C, Ch>) {
+    this.done = new Promise<void>((resolve, reject) => (this.settle = { resolve, reject }))
+    // Not an unhandled rejection when nobody listens: start() and /health report it too.
+    this.done.catch(() => {})
     this.cfg = config
     this.contracts = config.contracts as Record<string, ContractConfig>
     this.log = config.log ?? ((m) => console.log(`[indexer] ${m}`))
@@ -1270,6 +1293,7 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
 
   /** Mark the indexer failed (health 503) and stop all chains. */
   fail(e: Error) {
+    this.settle.reject(e)
     this.phase = 'failed'
     this.lastError = e.message
     this.stopped = true
@@ -1324,6 +1348,7 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
     // Let in-flight chunks finish (or fail) before giving up the lease.
     await Promise.all(Object.values(this.chains).map((c) => c.idle()))
     await this._store?.release()
+    this.settle.resolve()
   }
   /** stop() and close the database connection. Call on SIGTERM. */
   async close() {
