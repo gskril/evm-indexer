@@ -113,4 +113,5 @@ export type Database<S extends Schema> = { [T in keyof S]: Row<S[T]> }
 // ---------------------------------------------------------------- codecs & read-side plugin
 
 export { BIG_WIDTH, decodeBigint, decodeValue, encodeSqliteBigint, IndexerPlugin, type Dialect } from './plugin.ts'
+export { readSnapshot, readSyncStatus, type SyncStatus, type ChainSyncStatus } from './sync-status.ts'
 export const jsonReplacer = (_: string, v: unknown) => (typeof v === 'bigint' ? v.toString() : v)

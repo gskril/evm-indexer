@@ -95,6 +95,8 @@ const FORMAT = '4'
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/
 const PG_TYPE: Record<ColumnKind, string> = { text: 'text', hex: 'text', bigint: 'numeric(78,0)', int: 'bigint', bool: 'boolean', json: 'jsonb' }
 const PG_ARRAY: Record<ColumnKind, [string, string]> = { text: ['text[]', ''], hex: ['text[]', ''], bigint: ['numeric[]', ''], int: ['int8[]', ''], bool: ['boolean[]', ''], json: ['text[]', '::jsonb'] }
+/** Column kinds whose values have no size bound, so can outgrow a Postgres btree entry. */
+const UNBOUNDED = new Set<ColumnKind>(['text', 'hex', 'json'])
 const LOG_COLS = ['chain_id', 'block', 'log_index', 'block_hash', 'ts', 'tx_hash', 'address', 'topics', 'data'] as const
 const LOG_KINDS: ColumnKind[] = ['int', 'int', 'int', 'text', 'int', 'text', 'text', 'text', 'text']
 
@@ -262,10 +264,27 @@ export class Store<S extends Schema = Schema> {
         ct = ct.addColumn(c, sql.raw(type) as any, (b) => (col.isNotNull ? b.notNull() : b))
       }
       await ct.addPrimaryKeyConstraint(`${this.phys(name)}_pk`.slice(0, 60), def.primaryKey as any).execute()
+      const nameOf = (s: string) => (s.length > 60 ? `${this.phys(name).slice(0, 40)}_${hashStr(s)}` : s)
       for (const idx of def.indexes as string[][]) {
-        let iname = `${this.phys(name)}_${idx.join('_')}`
-        if (iname.length > 60) iname = `${this.phys(name).slice(0, 40)}_${hashStr(iname)}`
-        await ddl.createIndex(iname).ifNotExists().on(this.phys(name)).columns(idx).execute()
+        const base = `${this.phys(name)}_${idx.join('_')}`
+        const unbounded = pg ? idx.filter((c) => UNBOUNDED.has(def.columns[c]!.kind as ColumnKind)) : []
+        if (unbounded.length === 0) {
+          await ddl.createIndex(nameOf(base)).ifNotExists().on(this.phys(name)).columns(idx).execute()
+          continue
+        }
+        // A Postgres btree entry can't exceed ~2.7 KB, so one long text/hex/json value (a spam token
+        // name, calldata) would fail the write and stop the indexer. Columns of those kinds get a hash
+        // index instead: no size limit, and it serves `=` / `in` lookups (not ranges or ORDER BY).
+        // Hash indexes are single-column, so a mixed index becomes a btree over its bounded columns
+        // plus one hash index per unbounded column. Both are named by their columns, so indexes that
+        // overlap share them. The planner combines them with a bitmap AND.
+        // Tables created by older versions have a btree under the plain name: replace it.
+        await sql`DROP INDEX IF EXISTS ${sql.id(this.pgSchema, nameOf(base))}`.execute(raw)
+        const bounded = idx.filter((c) => !unbounded.includes(c))
+        if (bounded.length) await ddl.createIndex(nameOf(`${this.phys(name)}_${bounded.join('_')}`)).ifNotExists().on(this.phys(name)).columns(bounded).execute()
+        for (const c of unbounded) {
+          await ddl.createIndex(nameOf(`${this.phys(name)}_${c}_hash`)).ifNotExists().on(this.phys(name)).using('hash').column(c).execute()
+        }
       }
     }
   }
@@ -389,6 +408,10 @@ export class Store<S extends Schema = Schema> {
   }
   setCursor(chainId: number, n: bigint) {
     return this.chainMeta(chainId, `cursor:${this.id}:${chainId}`, String(n))
+  }
+  /** Freshness for readers (`readSyncStatus`): the head seen and the time, committed with the cursor. */
+  setSyncInfo(chainId: number, sync: SyncInfo) {
+    return this.chainMeta(chainId, `sync:${this.id}:${chainId}`, syncValue(sync))
   }
   /** Highest block whose logs (for this instance's filters) are in the shared `_logs` cache. */
   getCachedTo(chainId: number) {
@@ -744,7 +767,8 @@ export class Store<S extends Schema = Schema> {
    * drop its unfinalized data for that chain past `block`, and set its cursor to
    * `block`. Shared caches only hold finalized data, so they are untouched.
    */
-  async revertTo(chainId: number, block: bigint): Promise<number> {
+  /** Revert this chain's writes above `block`. `sync` is recorded with the new cursor, for readers. */
+  async revertTo(chainId: number, block: bigint, sync?: SyncInfo): Promise<number> {
     const n = Number(block)
     let count = 0
     const touched = new Set<string>()
@@ -770,8 +794,9 @@ export class Store<S extends Schema = Schema> {
       await q.deleteFrom('_pending_logs').where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '>', n).execute()
       await q.deleteFrom('_blocks').where('build', '=', this.id).where('chain_id', '=', chainId).where('number', '>', n).execute()
       await q.deleteFrom('_children').where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '>', n).execute()
-      const key = `cursor:${this.id}:${chainId}`
-      await q.insertInto('_meta').values({ key, value: String(block) }).onConflict((oc) => oc.column('key').doUpdateSet({ value: String(block) })).execute()
+      const meta: [string, string][] = [[`cursor:${this.id}:${chainId}`, String(block)]]
+      if (sync) meta.push([`sync:${this.id}:${chainId}`, syncValue(sync)])
+      for (const [key, value] of meta) await q.insertInto('_meta').values({ key, value }).onConflict((oc) => oc.column('key').doUpdateSet({ value })).execute()
     })
     // Again after commit: a filter built while the transaction was open saw the pre-revert rows.
     for (const t of touched) this.dropKeyFilter(t)
@@ -974,7 +999,7 @@ export class Store<S extends Schema = Schema> {
       if (row && Date.now() - Number(row.heartbeat_at) <= this.leaseMs) throw new Error(`refusing to drop build ${id}: held by a running process`)
       for (const t of row ? (JSON.parse(row.tables) as string[]) : []) await sql`DROP TABLE IF EXISTS ${this.viewRef(`${t}__${id}`)}`.execute(q)
       for (const t of ['_undo', '_pending_logs', '_blocks', '_children'] as const) await q.deleteFrom(t).where('build', '=', id).execute()
-      await q.deleteFrom('_meta').where((eb) => eb.or([eb('key', 'like', `cursor:${id}:%`), eb('key', 'like', `cached_to:${id}:%`)])).execute()
+      await q.deleteFrom('_meta').where((eb) => eb.or([eb('key', 'like', `cursor:${id}:%`), eb('key', 'like', `cached_to:${id}:%`), eb('key', 'like', `sync:${id}:%`)])).execute()
       await q.deleteFrom('_builds').where('id', '=', id).execute()
     })
   }
@@ -1005,6 +1030,10 @@ export class Store<S extends Schema = Schema> {
     await sql`SELECT 1`.execute(this.base)
   }
 }
+
+/** What readers see about a chain's progress (`readSyncStatus`): its name and the head seen at the commit. */
+export type SyncInfo = { name: string; head: bigint | undefined }
+const syncValue = (s: SyncInfo) => JSON.stringify({ name: s.name, head: s.head === undefined ? null : String(s.head), at: Date.now() })
 
 const wellFormed = (s: string) => {
   const w = s as string & { isWellFormed(): boolean; toWellFormed(): string }

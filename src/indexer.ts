@@ -630,6 +630,10 @@ class ChainSync {
     this.stopStatusLog()
   }
 
+  private syncInfo() {
+    return { name: this.name, head: this.lastHead?.number }
+  }
+
   status(readiness: IndexerConfig['readiness'] = {}): ChainStatus {
     const head = this.lastHead?.number
     const lag = head === undefined ? null : Number(head > this.cursor ? head - this.cursor : 0n)
@@ -988,6 +992,7 @@ class ChainSync {
             await s.setCachedTo(this.id, fin)
           }
           await s.setCursor(this.id, to)
+          await s.setSyncInfo(this.id, this.syncInfo())
           await s.commit()
           this.cursor = to
           this.newChildren = this.newChildren.filter((c) => !children.includes(c))
@@ -1013,6 +1018,7 @@ class ChainSync {
         s.currentBlock = block
         await this.ix.setupFn!({ chain: { name: this.name, id: this.id }, db: s, block, client: { readContract: (p: any) => this.readContract({ ...p, blockNumber: p.blockNumber ?? block }, pinned) } as ReadClient })
         await s.setCursor(this.id, block)
+        await s.setSyncInfo(this.id, this.syncInfo())
         await s.commit()
       } catch (e) {
         s.rollback()
@@ -1368,7 +1374,7 @@ class ChainSync {
       throw new Error(`reorg deeper than finalized block ${floor}; refusing to continue with possibly inconsistent data`)
     }
     const target = ancestor
-    const reverted = await this.ix.lock.run(() => this.store.revertTo(this.id, target))
+    const reverted = await this.ix.lock.run(() => this.store.revertTo(this.id, target, this.syncInfo()))
     this.metrics.reorgs++
     this.metrics.revertedWrites += reverted
     this.log(`reorg: reverted ${this.cursor - target} blocks (${reverted} writes) to ${target}`)

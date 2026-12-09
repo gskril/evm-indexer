@@ -64,15 +64,17 @@ indexer.done.catch(die)
 await indexer.start().catch(die)
 ```
 
-Consumers read through one view per table (`SELECT * FROM delegate`). Each view points at the live build's tables. See [Typed reads](#typed-reads).
+Consumers read through one view per table (`SELECT * FROM delegate`). Each view points at the live build's tables. See [Typed reads](#typed-reads). In production, run the API as its own service; see [Running the API separately](#running-the-api-separately).
 
 ## Typed reads
 
 The schema drives the types end to end. Columns are `t.text()`, `t.hex()` (lowercased `0x…`), `t.bigint()` (uint256-safe), `t.int()`, `t.bool()` and `t.json<T>()`. They are nullable unless marked `.notNull()` or part of the primary key.
 
+On Postgres, `indexes` on `text`, `hex` and `json` columns are hash indexes, because a btree can't hold a value over about 2.7 KB (a spam token name or long calldata would otherwise fail the write). They speed up `=` and `in`, not ranges or `ORDER BY`. A multi-column index that mixes them becomes a btree over its other columns plus a hash index per unbounded column. Primary keys are always btrees, so keep long free-form text out of them.
+
 - **In handlers:** `indexer.on('Contract:Event')` only accepts events in that contract's ABI, and `event.args` and `event.name` are typed from it. ABIs must have literal types (`as const` or `parseAbi`); one typed as `Abi` or `any` is a compile error. `db.find/insert/upsert/update/delete` only accept known tables, columns, value types and full primary keys. `insert` requires every NOT NULL column, unknown columns are rejected (including in `upsert`/`update` callbacks), and primary-key columns can't be patched. A factory's `parameter` must name an input of its event, and `factory.contract` must name a contract of the config. `client.readContract` is typed from the ABI and function name.
 - **In the same process:** `indexer.db` is a `Kysely<Database<typeof schema>>` over the views.
-- **From another Bun process:** `createReader(schema, { database, databaseSchema })`.
+- **From another Bun process:** `createReader(schema, { database, databaseSchema })`. `readSyncStatus(db)` tells it which block the data is at (see [Freshness](#freshness)).
 - **From Node, Next.js or any Kysely dialect:** import the schema and add the plugin:
 
   ```ts
@@ -92,6 +94,59 @@ The schema drives the types end to end. Columns are `t.text()`, `t.hex()` (lower
 - **From a repo that can't import the schema:** `bun scripts/generate-types.ts path/to/schema.ts > db-types.ts` writes a standalone file. It contains the `DB` interface, a `columns` map and its own copy of `IndexerPlugin`, and its only import is `kysely`. Use it as `new Kysely<DB>({ dialect, plugins: [new IndexerPlugin(columns)] })`.
 
 Inside the indexer, the store is built on Kysely too, with dialects on Bun's built-in drivers (`bun:sqlite`, `Bun.SQL`). The only runtime dependency besides `viem` is `kysely`.
+
+## Running the API separately
+
+The indexer is the only writer. An API is a separate, stateless process that reads the views, so you can run as many copies as you need behind a load balancer. Postgres stays the source of truth. The API imports only the schema file: no handlers, ABIs or RPC config. `examples/api/server.ts` is a full example over the zksync-governance schema.
+
+```
+RPC ──▶ indexer (1 process) ──writes──▶ Postgres ◀──reads── API (N processes)
+```
+
+- **Indexer: one process per configuration.** A second copy of the same build doesn't split the work. It takes its own table set and replays the history itself, and the newest process takes the views. That is how a zero-downtime deploy works, not a way to scale. One process already runs every chain.
+- **API: any number of instances.** Each one holds a pool (`createReader(..., { max })`), so the total connection count is `max` × instances, plus the indexer's pool. Put PgBouncer or your provider's pooler in front once that gets large. A Postgres read replica also works, but adds replication lag.
+- **Deploys don't touch the API.** The views swap to a new build in one transaction, so API instances never restart for an indexer deploy and never see a half-built table.
+- **Two indexer configurations in one database need separate `databaseSchema`s.** Each configuration publishes its own views and live build.
+
+### Freshness
+
+`readSyncStatus(db)` reads how fresh the data behind the views is, from the database alone. The API doesn't need to reach the indexer's `/status`. It works on any Kysely instance: the one from `createReader`, or a Node `PostgresDialect` with `IndexerPlugin`. It and `readSnapshot` are exported from both `@gregskril/evm-indexer` and `@gregskril/evm-indexer/schema`.
+
+```ts
+const sync = await readSyncStatus(db)
+// {
+//   liveBuild: '045373c2ef',      // the instance the views point at (null before the first publish)
+//   heartbeatAt: 1796853499285,   // last heartbeat of the process writing those tables
+//   writerAlive: true,            // heartbeat newer than leaseMs (pass { leaseMs } if you changed it)
+//   chains: [{ chainId: 324, name: 'zksync', block: 53_400_120n, head: 53_400_120n, lagBlocks: 0, updatedAt: 1796853503384 }],
+// }
+```
+
+- **`block`** is the last block whose writes are visible through the views. It is committed in the same transaction as the data.
+- **`head`** is the chain head the indexer had seen at that commit.
+- **`updatedAt`** is when that commit happened. A reorg revert also updates it.
+
+At the tip, the indexer commits every block, even blocks with no matching logs. A growing `now - updatedAt` therefore means one of three things: the indexer has stalled, the chain stopped producing blocks, or the chain reached its `stopAtBlock`.
+
+Before any indexer has run against the database, `readSyncStatus` returns `liveBuild: null` and no chains.
+
+To report exactly the block a response reflects, use `readSnapshot`. Pass the views your queries read:
+
+```ts
+const { sync, data } = await readSnapshot(db, ['delegate'], (trx) =>
+  trx.selectFrom('delegate').selectAll().orderBy('votes', 'desc').limit(10).execute(),
+)
+// sync.chains[0].block is the block `data` reflects
+```
+
+It runs `fn` in a read-only `repeatable read` transaction that also reads the sync status.
+
+- **Why not just a transaction?** On Postgres, a transaction is not enough. Postgres finds a view's definition in the latest committed catalog, not in the transaction's snapshot. If a deploy swaps the views between your two reads, your rows come from the new build while the status describes the old one.
+- **What `readSnapshot` does about it:** it first locks the listed views in `ACCESS SHARE` mode, before the snapshot starts. A swap then waits until the transaction ends. Postgres queues requests for a lock in order, so a waiting swap holds up new reads of those views for as long as the oldest open transaction runs. Keep `fn` short.
+- **SQLite** (WAL) keeps the schema in the snapshot, so it doesn't need the lock. With `read only`, `createReader`'s dialect starts the transaction `DEFERRED`, so the reader never takes the write lock. SQLite doesn't enforce `read only`, though: a write inside such a transaction tries to upgrade the lock and can fail with `SQLITE_BUSY`.
+- **Before the views exist**, `readSnapshot` throws, because they haven't been published yet.
+
+The example API puts this in `x-indexed-block` and `x-indexed-at` response headers. It also serves `GET /sync`, which returns 503 when the writer is gone or nothing has committed for `MAX_STALE_MS`. Point an uptime alert at `/sync`, not the load balancer's health check: when the indexer stalls, the API should keep serving the last indexed state rather than having every instance pulled at once. The example's `/health` only checks the database connection (`SELECT 1`), so it passes even before the indexer has published views.
 
 ## Multiple chains
 
@@ -232,7 +287,7 @@ Railway setup for Postgres:
 1. Add a Postgres service.
 2. Set `DATABASE_URL=${{Postgres.DATABASE_URL}}` on the indexer.
 3. Keep the healthcheck on `/ready`.
-4. Point the API at the same database and query the views (see [Typed reads](#typed-reads)).
+4. Add the API as a second service from the same repo, with `DATABASE_URL=${{Postgres.DATABASE_URL}}` and a config like `examples/api/railway.json` (start command `bun examples/api/server.ts`, healthcheck `/health`). Scale its replicas as needed. Keep the indexer at one replica. See [Running the API separately](#running-the-api-separately).
 
 ## Status / known gaps
 
@@ -265,10 +320,13 @@ Railway setup for Postgres:
 - two chains in one database: per-chain cursors, and a reorg on one chain leaving the other untouched
 - typed reads on both backends: bigint (including negative values and ordering), bool, json and int columns, also from a separate reader connection
 - generated standalone types
+- `readSyncStatus` and `readSnapshot` from a separate reader: before any indexer ran, at the tip, after the writer stopped, and per chain after a reorg
+- a view swap during `readSnapshot` on Postgres: the swap waits, and the rows and the reported build match
 - bloom skipping, non-archive rejection, atomic chunks on handler failure, `insert` conflicts, and reindexing with zero RPC calls
 
 Examples and scripts:
 - `examples/zksync-governance/`: port of the zksync-governance Ponder indexer (`schema.ts` + `index.ts`)
+- `examples/api/`: a read-only HTTP API as its own service (`createReader`, `readSnapshot`, `readSyncStatus`), with freshness headers and a `/sync` staleness endpoint
 - `examples/multichain/`: governance tokens on mainnet, Arbitrum, OP Mainnet and zkSync, plus Uniswap V3 pools on Base, in one database. `verify.ts` checks indexed rows against on-chain view calls.
 - `scripts/generate-types.ts`: standalone Kysely types for a schema
 - `scripts/preflight-check.ts`: run the archive check against any URL
