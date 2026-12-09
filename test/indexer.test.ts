@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { createIndexer, createReader, generateTypes, PreflightError, RpcUnavailableError, t, table } from '../src/index.ts'
-import { COUNTER, COUNTER2, counterAbi, INC, MockChain, type MockLog } from './mock-chain.ts'
+import { COUNTER, COUNTER2, counterAbi, INC, MockChain, type MockLog, registryAbi } from './mock-chain.ts'
 
 const A = '0x00000000000000000000000000000000000000a1'
 const B = '0x00000000000000000000000000000000000000b2'
@@ -42,7 +42,7 @@ const schema = {
   totals: table({ who: t.hex().primaryKey(), total: t.bigint().notNull() }),
   incs: table({ id: t.text().primaryKey(), who: t.hex().notNull(), amount: t.bigint().notNull(), block: t.bigint().notNull() }),
 }
-const CHAIN_KEYS = new Set(['rpc', 'rpcOutageMs', 'ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'statusLogIntervalMs', 'initialBlockRange', 'maxChunkLogs', 'maxResponseBytes', 'concurrency', 'tipDistance', 'finality', 'useBloom'])
+const CHAIN_KEYS = new Set(['maxBlockRange', 'rpc', 'rpcOutageMs', 'ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'statusLogIntervalMs', 'initialBlockRange', 'maxChunkLogs', 'maxResponseBytes', 'concurrency', 'tipDistance', 'finality', 'useBloom'])
 function split(opts: Record<string, any>) {
   const chainOpts: Record<string, any> = {}
   const rest: Record<string, any> = {}
@@ -972,4 +972,193 @@ test('a single block over the response size limit is still read; the range estim
   expect(spans).toContain(1)
   // After the one-block fetch the estimate grows again instead of staying at 1.
   expect(Math.max(...spans.slice(spans.lastIndexOf(1)))).toBeGreaterThan(8)
+})
+
+// ---------------------------------------------------------------- recursive factories
+
+/** Registry addresses; ROOT is the static seed. */
+const reg = (n: number) => `0x${(0xabc000 + n).toString(16).padStart(40, '0')}` as const
+const [ROOT, RA, RB, RC, RD, RE] = [0, 1, 2, 3, 4, 5].map(reg) as [`0x${string}`, `0x${string}`, `0x${string}`, `0x${string}`, `0x${string}`, `0x${string}`]
+const link = (parent: `0x${string}`, child: `0x${string}`): MockLog => ({ who: child, amount: 0n, address: parent, link: true })
+const inc = (registry: `0x${string}`, amount: bigint): MockLog => ({ who: A, amount, address: registry })
+const regSchema = {
+  seen: table({ id: t.text().primaryKey(), registry: t.hex().notNull(), amount: t.bigint().notNull(), block: t.bigint().notNull() }),
+  links: table({ child: t.hex().primaryKey(), parent: t.hex().notNull() }),
+}
+
+/** A recursive Registry seeded with ROOT. `order` receives Inc amounts in handler order. */
+function registryIndexer(c: MockChain, opts: Record<string, any> = {}, history?: 'full' | 'fromDiscovery', order: bigint[] = []) {
+  const { chainOpts, rest } = split(opts)
+  const ix = createIndexer({
+    chains: { local: { id: c.chainId, rpc: c.url, tipDistance: 3, pollingIntervalMs: 30, ...chainOpts } },
+    ...freshDb(),
+    log: () => {},
+    schema: regSchema,
+    contracts: { Registry: { abi: registryAbi, chain: 'local', address: ROOT, startBlock: 0, factory: { contract: 'Registry', event: registryAbi[1], parameter: 'child', history } } },
+    ...rest,
+  })
+  ix.on('Registry:Inc', async ({ event, db }) => {
+    order.push(event.args.amount)
+    // insert, not upsert: an event delivered twice fails the chunk
+    await db.insert('seen', { id: event.id, registry: event.log.address.toLowerCase() as `0x${string}`, amount: event.args.amount, block: event.block.number })
+  })
+  ix.on('Registry:Link', async ({ event, db }) => {
+    await db.upsert('links', { child: event.args.child.toLowerCase() as `0x${string}`, parent: event.log.address.toLowerCase() as `0x${string}` }, {})
+  })
+  indexers.push(ix)
+  return ix
+}
+const amounts = async (ix: any) => (await ix.store.own.selectFrom('seen').select('amount').execute()).map((r: any) => r.amount as bigint).sort((x: bigint, y: bigint) => (x < y ? -1 : x > y ? 1 : 0))
+const childSet = async (ix: any, c: MockChain) => (await ix.store.children(c.chainId)).map((r: any) => r.address).sort()
+const logsAt = (m: Record<number, MockLog[]>) => (i: number) => m[i] ?? []
+
+test('recursive factory: a 4-level chain (root -> A -> B -> C) is indexed through backfill, catch-up and the tip', async () => {
+  const c = chain(30, logsAt({
+    2: [inc(RC, 2n)], // before C is linked: not indexed (history defaults to fromDiscovery)
+    3: [link(ROOT, RA)], 8: [link(RA, RB)], 12: [link(RB, RC)], 15: [inc(RC, 15n)],
+    20: [inc(RC, 20n), inc(RB, 21n)], 27: [link(RC, RD)], 28: [inc(RD, 28n)],
+  }))
+  c.finalizedLag = 6 // backfill to 24, then range catch-up and block-by-block
+  const ix = registryIndexer(c, { initialBlockRange: 4, maxBlockRange: 4 })
+  await ix.start()
+  c.mine([link(RD, RE)])
+  c.mine([inc(RE, 40n), inc(RA, 41n)])
+  await until(() => at(ix) === BigInt(c.head()))
+  expect(await amounts(ix)).toEqual([15n, 20n, 21n, 28n, 40n, 41n])
+  expect(await childSet(ix, c)).toEqual([RA, RB, RC, RD, RE])
+})
+
+test('recursive factory: a whole chain created in one block (one transaction) resolves, with events after each link', async () => {
+  const c = chain(10, logsAt({ 5: [inc(RB, 1n), link(ROOT, RA), link(RA, RB), inc(RB, 2n), link(RB, RC), inc(RC, 3n), inc(RA, 4n)] }))
+  c.finalizedLag = 0
+  const order: bigint[] = []
+  const ix = registryIndexer(c, { initialBlockRange: 1000 }, undefined, order)
+  await ix.start()
+  // The same at the tip, where blocks are fetched by hash.
+  c.mine([link(RC, RD), link(RD, RE), inc(RE, 10n), link(RE, reg(6)), inc(reg(6), 11n)])
+  await until(() => at(ix) === BigInt(c.head()))
+  // Same-block logs before the link are in the discovery block, so they count too.
+  expect(order).toEqual([1n, 2n, 3n, 4n, 10n, 11n])
+  expect(await childSet(ix, c)).toEqual([RA, RB, RC, RD, RE, reg(6)])
+})
+
+test('recursive factory: cycles and a child linked by several parents are deduplicated', async () => {
+  const c = chain(10, logsAt({
+    2: [link(ROOT, RA)], 3: [link(RA, RB)],
+    4: [link(RB, RA), link(RB, ROOT), link(RA, RA)], // back to an ancestor, the seed, itself
+    5: [link(RA, RC), link(RB, RC), link(RB, '0x0000000000000000000000000000000000000000')], 6: [inc(RC, 6n), inc(RA, 7n), inc(ROOT, 8n)],
+  }))
+  c.finalizedLag = 2
+  const ix = registryIndexer(c, { initialBlockRange: 2 })
+  await ix.start()
+  c.mine([link(RC, RB), link(RC, RD), link(RA, RD), link(RD, RD)])
+  c.mine([inc(RD, 9n)])
+  await until(() => at(ix) === BigInt(c.head()))
+  expect(await amounts(ix)).toEqual([6n, 7n, 8n, 9n])
+  expect(await childSet(ix, c)).toEqual([RA, RB, RC, RD]) // the seed is not a child, nor the zero address (an unlink)
+})
+
+test('a child linked twice in one range keeps its earliest link, even when that link is found in a later discovery round', async () => {
+  // Root links C directly at 9 (seen first), and through A at 4 (found only after A's logs are fetched).
+  const c = chain(12, logsAt({ 2: [link(ROOT, RA)], 4: [link(RA, RC)], 6: [inc(RC, 6n)], 9: [link(ROOT, RC)], 10: [inc(RC, 10n)] }))
+  c.finalizedLag = 0
+  const ix = registryIndexer(c, { initialBlockRange: 1000, stopAtBlock: 12 })
+  await ix.start()
+  expect(await amounts(ix)).toEqual([6n, 10n])
+  expect((await ix.store.children(c.chainId)).find((r: any) => r.address === RC)?.block).toBe(4n)
+})
+
+test("history: 'full' applies a child's earlier events in chain order during backfill, and right after the link at the tip", async () => {
+  const c = chain(20, logsAt({
+    1: [inc(RA, 1n)], 2: [inc(RC, 2n)], 3: [link(ROOT, RA)], 4: [inc(RC, 4n), inc(RE, 104n)],
+    5: [inc(RD, 105n), inc(RA, 5n)], 6: [link(RD, RE)], 7: [inc(RD, 107n)], 8: [inc(RE, 108n)],
+    10: [link(RA, RC)], 12: [inc(RC, 12n)],
+  }))
+  c.finalizedLag = 3
+  const order: bigint[] = []
+  const ix = registryIndexer(c, { initialBlockRange: 3, maxBlockRange: 3 }, 'full', order)
+  await ix.start()
+  // Backfill (to the finalized block): every child is found first, so events are in chain order
+  // (C's events at 2 and 4 come before A's at 5, though C is linked only at 10).
+  expect(order).toEqual([1n, 2n, 4n, 5n, 12n])
+  // D (with child E linked at block 6) is linked at the tip: their earlier events come right after the link.
+  c.mine([inc(RA, 200n), link(RC, RD), inc(RD, 201n)])
+  await until(() => at(ix) === BigInt(c.head()))
+  expect(order).toEqual([1n, 2n, 4n, 5n, 12n, 200n, 104n, 105n, 107n, 108n, 201n])
+  const late = await ix.store.own.selectFrom('seen').select(['amount', 'block']).where('registry', '=', RE).orderBy('block').execute()
+  expect(late.map((r: any) => r.block)).toEqual([4n, 8n]) // late events keep their own block
+  expect(await childSet(ix, c)).toEqual([RA, RC, RD, RE])
+})
+
+test("history: 'full' after a restart: a child linked past the old cursor gets its earlier events once, right after the link", async () => {
+  const m = logsAt({ 1: [inc(RA, 1n)], 2: [inc(RC, 2n)], 3: [link(ROOT, RA)], 4: [inc(RC, 4n)], 10: [link(RA, RC)], 11: [inc(RC, 11n)], 14: [link(RC, RD)] })
+  const c = chain(16, (i) => [...m(i), ...(i === 7 ? [inc(RD, 7n)] : [])])
+  c.finalizedLag = 0
+  const db = sharedDb()
+  const first = registryIndexer(c, { ...db, stopAtBlock: 6 }, 'full')
+  await first.start()
+  await first.close()
+  const order: bigint[] = []
+  const second = registryIndexer(c, { ...db, stopAtBlock: 16, initialBlockRange: 2, maxBlockRange: 2 }, 'full', order)
+  await second.start()
+  expect(order).toEqual([2n, 4n, 11n, 7n])
+  expect(await amounts(second)).toEqual([1n, 2n, 4n, 7n, 11n])
+})
+
+test('a reorg that removes the block linking B drops B and C as children and reverts their writes, late history included', async () => {
+  const c = chain(20, logsAt({ 2: [link(ROOT, RA)], 5: [inc(RC, 50n)] }))
+  c.finalizedLag = 10
+  const ix = registryIndexer(c, {}, 'full')
+  await ix.start()
+  c.mine([link(RA, RB)])
+  c.mine([link(RB, RC), inc(RB, 1n)])
+  c.mine([inc(RC, 2n)])
+  await until(() => at(ix) === BigInt(c.head()))
+  expect(await amounts(ix)).toEqual([1n, 2n, 50n])
+  expect(await childSet(ix, c)).toEqual([RA, RB, RC])
+  c.reorg(3, [[], [], [], []])
+  await until(() => metrics(ix).reorgs > 0 && at(ix) === BigInt(c.head()))
+  expect(await amounts(ix)).toEqual([])
+  expect(await childSet(ix, c)).toEqual([RA])
+  expect((await ix.store.own.selectFrom('links').select('child').execute()).map((r: any) => r.child)).toEqual([RA])
+  // Linked again on the new fork: found again, with its (canonical) history.
+  c.mine([link(RA, RC)])
+  await until(() => at(ix) === BigInt(c.head()))
+  expect(await amounts(ix)).toEqual([50n])
+  expect(await childSet(ix, c)).toEqual([RA, RC])
+})
+
+test('recursive factory rebuild after a handler change replays from cache with no eth_getLogs, late tip history included', async () => {
+  const c = chain(30, logsAt({
+    2: [link(ROOT, RA)], 4: [inc(RD, 4n)], 6: [link(RA, RB)], 9: [inc(RB, 9n)], 12: [link(RB, RC)], 15: [inc(RC, 15n)], 18: [link(RD, RE)], 19: [inc(RE, 19n)],
+  }))
+  c.finalizedLag = 4
+  const db = { ...sharedDb(), finalityCheckIntervalMs: 0 }
+  const ix1 = registryIndexer(c, db, 'full')
+  await ix1.start()
+  c.mine([link(RC, RD), inc(RD, 31n)]) // D (and E through it) linked at the tip: late history
+  for (let i = 0; i < 5; i++) { c.mine(); await Bun.sleep(40) }
+  await until(() => at(ix1) === BigInt(c.head()) && ix1.store.getCachedTo(c.chainId) === BigInt(c.head() - 4))
+  c.finalizedLag = 0
+  c.mine()
+  await until(() => at(ix1) === BigInt(c.head()) && ix1.store.getCachedTo(c.chainId) === BigInt(c.head()))
+  await ix1.stop()
+  const expected = [4n, 9n, 15n, 19n, 31n]
+  expect(await amounts(ix1)).toEqual(expected)
+
+  const before = c.getLogsCalls.length
+  const ix2 = registryIndexer(c, { ...db, version: '2' }, 'full')
+  expect(ix2.buildId).not.toBe(ix1.buildId)
+  await ix2.start()
+  await until(() => ix2.status().ready)
+  expect(c.getLogsCalls.slice(before).filter((f) => f.address)).toEqual([])
+  expect(await amounts(ix2)).toEqual(expected)
+  expect(await childSet(ix2, c)).toEqual([RA, RB, RC, RD, RE])
+})
+
+test('factory config errors are reported at construction', () => {
+  const mk = (factory: any) => () => createIndexer({ chains: { a: { id: 1, rpc: 'http://x' } }, database: ':memory:', schema, contracts: { R: { abi: registryAbi, chain: 'a', address: ROOT, startBlock: 0, factory } } } as any)
+  expect(mk({ event: registryAbi[1], parameter: 'child' })).toThrow('factory needs an address or a contract')
+  expect(mk({ contract: 'Nope', event: registryAbi[1], parameter: 'child' })).toThrow('factory contract Nope is not configured on chain a')
+  expect(mk({ contract: 'R', event: registryAbi[1], parameter: 'child', history: 'all' })).toThrow("factory.history must be 'full' or 'fromDiscovery'")
 })

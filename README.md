@@ -45,7 +45,7 @@ const indexer = createIndexer({
   contracts: {
     // the same ABI on several chains
     Token: { abi: tokenAbi, chain: { mainnet: { address: '0x…', startBlock: 13_533_418 }, zksync: { address: '0x…', startBlock: 34_572_100 } } },
-    // one chain; factory children discovered from an event
+    // one chain; factory children discovered from an event (see Factories)
     Minter: { abi: minterAbi, chain: 'zksync', startBlock: 53_321_793, factory: { address: '0x…', event: createdEvent, parameter: 'minterAddress' } },
   },
 })
@@ -70,7 +70,7 @@ Consumers read through one view per table (`SELECT * FROM delegate`). Each view 
 
 The schema drives the types end to end. Columns are `t.text()`, `t.hex()` (lowercased `0x…`), `t.bigint()` (uint256-safe), `t.int()`, `t.bool()` and `t.json<T>()`. They are nullable unless marked `.notNull()` or part of the primary key.
 
-- **In handlers:** `indexer.on('Contract:Event')` only accepts events in that contract's ABI, and `event.args` and `event.name` are typed from it. ABIs must have literal types (`as const` or `parseAbi`); one typed as `Abi` or `any` is a compile error. `db.find/insert/upsert/update/delete` only accept known tables, columns, value types and full primary keys. `insert` requires every NOT NULL column, unknown columns are rejected (including in `upsert`/`update` callbacks), and primary-key columns can't be patched. A factory's `parameter` must name an input of its event. `client.readContract` is typed from the ABI and function name.
+- **In handlers:** `indexer.on('Contract:Event')` only accepts events in that contract's ABI, and `event.args` and `event.name` are typed from it. ABIs must have literal types (`as const` or `parseAbi`); one typed as `Abi` or `any` is a compile error. `db.find/insert/upsert/update/delete` only accept known tables, columns, value types and full primary keys. `insert` requires every NOT NULL column, unknown columns are rejected (including in `upsert`/`update` callbacks), and primary-key columns can't be patched. A factory's `parameter` must name an input of its event, and `factory.contract` must name a contract of the config. `client.readContract` is typed from the ABI and function name.
 - **In the same process:** `indexer.db` is a `Kysely<Database<typeof schema>>` over the views.
 - **From another Bun process:** `createReader(schema, { database, databaseSchema })`.
 - **From Node, Next.js or any Kysely dialect:** import the schema and add the plugin:
@@ -102,6 +102,48 @@ Inside the indexer, the store is built on Kysely too, with dialects on Bun's bui
 - **Key per-chain data by chain id.** Include `chain.id` in the primary key of any table that more than one chain writes to, as in the example above. A reorg reverts only the reorged chain's writes. If two chains update the same row inside their unfinalized windows, the revert restores that chain's earlier value over the other chain's later write.
 - **Event ids** are `<chainId>-<block>-<logIndex>`, so they're unique across chains.
 - **Readiness.** The views swap, and `/ready` returns 200, only once every chain has reached its head.
+
+## Factories
+
+A contract without fixed addresses gets them from a factory event: every `parameter` of `event` emitted by a factory is a child address.
+
+```ts
+contracts: {
+  // Fixed factory address(es)
+  Pool: { abi: poolAbi, chain: 'base', startBlock: 1_371_680, factory: { address: ['0x…', '0x…'], event: poolCreated, parameter: 'pool' } },
+  // Recursive: every Registry address, static or discovered, is a factory for more Registries
+  Registry: {
+    abi: registryAbi,
+    chain: 'mainnet',
+    address: [ROOT_REGISTRY, ETH_REGISTRY], // seeds
+    startBlock: 26_105_621,
+    factory: { contract: 'Registry', event: subregistryUpdated, parameter: 'subregistry', history: 'full' },
+  },
+}
+```
+
+- **`factory.address`**: one address or an array.
+- **`factory.contract`**: every address of that contract on the chain is a factory, its static addresses and every child discovered for it. A contract naming itself is a recursive factory: children link children to any depth. `address` and `contract` can be combined.
+- **Discovery is resolved per range.** A tree created in one block, or one transaction, is followed down to its last level before the range is applied. Cycles (a registry linking an ancestor, itself or a seed) and a child linked by several parents add the child once, at its earliest link. Children are not removed when a parent unlinks them, and the zero address (an unlink, in ENSv2) is never a child.
+- **Requests.** Address lists go out 500 per `eth_getLogs` request, so large child sets work, at the cost of more requests per range.
+
+### `history`
+
+| `history` | A child's events are indexed |
+|---|---|
+| `'fromDiscovery'` (default) | from the block of the factory event that linked it. The whole block counts, so events the child emitted earlier in the same block or transaction (e.g. in its constructor) are included. |
+| `'full'` | from the placement's `startBlock`, including events the child emitted before it was linked (e.g. a registry that was filled first and linked later). |
+
+Ordering with `'full'`:
+- **Backfill (start → finalized) is in chain order.** Before any handler runs, the indexer scans only the factory events over the whole range, repeating for each newly found factory until no new children appear. Then every child is known, and backfill applies its whole history in chain order, before the event that links it. The children are stored right away, so a restart doesn't lose them.
+- **A child discovered later is delivered at discovery.** That covers children linked above the finalized block (catch-up and the tip), and children linked past the point an earlier run stopped at. The indexer fetches the child's history (and that of children it linked in that history, recursively) and applies it **right after the factory event that linked it**, in its original order. Then the rest of the block follows. `event.block` and `event.id` are the events' own; their writes belong to the discovery block.
+- **A rebuild replays in chain order.** The cache holds those events by their own blocks, so a new build (handler change, `version` bump) applies them where they happened, as a backfill would. Handlers whose result depends on the order between a child's early events and its link can differ between the live build and a rebuild. Write handlers so either order gives the same result (e.g. don't require the link to be processed first), or bump `version` to rebuild in chain order.
+
+Reorgs and storage:
+- Children are stored per instance (`_children`), with the block that linked them. A child delivered at discovery is stored with the discovery block, and so is any child found in its history.
+- A reorg reverts every block above the common ancestor, so it also drops children linked in those blocks, at every depth (a dropped registry's grandchildren were linked in the same or later blocks). Their writes are reverted through the undo log, late history included. If the new fork links them again, they are discovered again.
+- Children and their history spans are recorded in the coverage table. A rebuild finds them in the shared cache, level by level, with no log requests.
+- The build id hashes the whole factory config (`address`, `contract`, `event`, `parameter`, `history`).
 
 ## How it syncs
 
@@ -215,6 +257,7 @@ Railway setup for Postgres:
 - a websocket drop with HTTP fallback, and a silent websocket
 - new builds replaying from the cache without log fetches, while old views keep serving
 - an added contract fetching only its own span, and rollback to a kept build
+- recursive factories: a 4-level chain over backfill, catch-up and tip; a whole chain created in one block; cycles and duplicate links; `history: 'full'` in chain order during backfill, at the link for children found at the tip or after a restart; a reorg dropping linked children and their writes; a rebuild of the tree with no log requests
 - `/health`, `/ready` and `/status`
 - the same build started while the old process still runs: separate tables, the newest process takes the views, and the old one never takes them back
 - a reorg seen by one of two processes: only its own tables are reverted, and the shared cache holds finalized logs only

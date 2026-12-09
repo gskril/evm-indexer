@@ -83,10 +83,31 @@ export type ChainConfig = {
   stopAtBlock?: number | bigint
 }
 
+/**
+ * Where a contract's addresses come from when they aren't known up front: `parameter` of `event`,
+ * emitted by a factory. Give the factory as fixed `address`(es), as a `contract` of this config
+ * (every address of that contract on the chain, static or discovered, is a factory), or both.
+ * A contract that names itself (`contract: 'Registry'` on `Registry`) is a recursive factory:
+ * every child it discovers is a factory for further children.
+ */
+export type FactoryConfig = ({ address: Address | readonly Address[]; contract?: string } | { address?: Address | readonly Address[]; contract: string }) & {
+  event: AbiEvent
+  parameter: string
+  /**
+   * Which of a child's events are indexed.
+   * - `'fromDiscovery'` (default): from the block of the factory event that linked it (that whole block).
+   * - `'full'`: from the placement's `startBlock`, including events the child emitted before it was linked.
+   *   During backfill every child is found first, so these are applied in chain order. A child found
+   *   above the finalized block (or after a restart) has its earlier events delivered right after the
+   *   factory event that linked it, in their original order. See the README.
+   */
+  history?: 'fromDiscovery' | 'full'
+}
+
 export type ContractPlacement = {
   address?: Address | readonly Address[]
   /** Child contracts discovered from a factory event. */
-  factory?: { address: Address; event: AbiEvent; parameter: string }
+  factory?: FactoryConfig
   /** Absolute block, or negative = that many blocks before the head at first start (persisted). */
   startBlock: number | bigint
   endBlock?: number | bigint
@@ -209,26 +230,58 @@ type RawLog = {
   removed?: boolean
   /** Set when blockTimestamp came from a header we fetched or from our own cache. */
   tsTrusted?: boolean
+  /**
+   * Late delivery: an event from before a child was discovered, applied right after the factory
+   * event that linked it (`at`), and only to the child's own contract (`lateFor`).
+   */
+  at?: Pos
+  lateFor?: string
+}
+/** A log's position: block, then log index. */
+type Pos = readonly [bigint, number]
+const cmpPos = (a: Pos, b: Pos) => (a[0] === b[0] ? a[1] - b[1] : a[0] < b[0] ? -1 : 1)
+const posOf = (l: RawLog): Pos => [BigInt(l.blockNumber), Number(l.logIndex)]
+/** Chain order; late logs go right after the log that linked their contract, in their own chain order. */
+function sortLogs(logs: RawLog[]) {
+  const keyed = logs.map((l) => ({ l, p: posOf(l) }))
+  keyed.sort((a, b) => cmpPos(a.l.at ?? a.p, b.l.at ?? b.p) || (a.l.at ? 1 : 0) - (b.l.at ? 1 : 0) || cmpPos(a.p, b.p))
+  for (let i = 0; i < keyed.length; i++) logs[i] = keyed[i]!.l
+  return logs
 }
 type Source = {
   contract: string
   start: bigint
   end: bigint
-  /** First block logs can exist (creation block for factory children); used for cache coverage. */
+  /** First block whose logs are applied (discovery block for factory children, or `start` with full history); used for cache coverage. */
   covFrom: bigint
   selectors: Map<string, AbiEvent>
+  /** Late child: its logs before this position are delivered late, so regular copies of them are skipped. */
+  after?: Pos
+  /** Factory children: the block they are stored at (reverted with it). */
+  block?: bigint
 }
+/** One factory declaration (on the child contract's placement). */
+type FactorySpec = { child: string; selector: string; event: AbiEvent; parameter: string; full: boolean; start: bigint }
+/** A factory address watched for one spec. `parent` is the contract the address belongs to (none for a fixed `factory.address`). */
+type FactoryWatch = { spec: FactorySpec; from: bigint; parent?: string; after?: Pos }
+/** A child whose earlier events are delivered late, right after `at`. */
+type LateChild = { address: string; contract: string; at: Pos; covFrom: bigint }
+type Child = { address: string; contract: string; block: bigint }
 type Filter = { key: string; address: string; topic: string; from: bigint; to: bigint }
-type Placement = { contract: string; abi: Abi; address: string[]; factory?: ContractPlacement['factory']; startBlock: bigint; endBlock?: bigint; relativeStart: boolean }
+type FactoryPlacement = { addresses: string[]; contract?: string; event: AbiEvent; parameter: string; history: 'fromDiscovery' | 'full' }
+type Placement = { contract: string; abi: Abi; address: string[]; factory?: FactoryPlacement; startBlock: bigint; endBlock?: bigint; relativeStart: boolean }
 const MAX_BLOCK = BigInt(Number.MAX_SAFE_INTEGER)
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
+const toList = (a: Address | readonly Address[] | undefined) => (a === undefined ? [] : Array.isArray(a) ? [...a] : [a as string]).map((x) => x.toLowerCase())
 
 function placements(contracts: Record<string, ContractConfig>, chainName: string): Placement[] {
   const out: Placement[] = []
   for (const [contract, c] of Object.entries(contracts)) {
     const p: ContractPlacement | undefined = typeof c.chain === 'string' ? (c.chain === chainName ? (c as ContractPlacement) : undefined) : c.chain[chainName]
     if (!p) continue
-    const address = p.address === undefined ? [] : (Array.isArray(p.address) ? [...p.address] : [p.address as string]).map((a) => a.toLowerCase())
-    out.push({ contract, abi: c.abi, address, factory: p.factory, startBlock: BigInt(p.startBlock), endBlock: p.endBlock === undefined ? undefined : BigInt(p.endBlock), relativeStart: BigInt(p.startBlock) < 0n })
+    const f = p.factory
+    const factory: FactoryPlacement | undefined = f && { addresses: toList(f.address), contract: f.contract, event: f.event, parameter: f.parameter, history: f.history ?? 'fromDiscovery' }
+    out.push({ contract, abi: c.abi, address: toList(p.address), factory, startBlock: BigInt(p.startBlock), endBlock: p.endBlock === undefined ? undefined : BigInt(p.endBlock), relativeStart: BigInt(p.startBlock) < 0n })
   }
   return out
 }
@@ -247,7 +300,10 @@ class ChainSync {
   readonly metrics = { reorgs: 0, revertedWrites: 0, tipBlocks: 0, tipBlocksSkippedByBloom: 0, logs: 0 }
   private placements: Placement[]
   private sources = new Map<string, Source[]>() // address -> sources
-  private factories = new Map<string, { contract: string; selector: string; event: AbiEvent; parameter: string; start: bigint }[]>()
+  private factories = new Map<string, FactoryWatch[]>() // address -> factory specs it is watched for
+  /** Factory specs whose factories are every address of a contract (key: that contract). */
+  private specsByParent = new Map<string, FactorySpec[]>()
+  private selectorCache = new Map<string, Map<string, AbiEvent>>()
   private rangeEstimate: number
   private rangeCap = Number.MAX_SAFE_INTEGER
   private headQueue: RawHeader[] = []
@@ -255,8 +311,12 @@ class ChainSync {
   private lastFinalityCheck = 0
   private trustTimestamps?: boolean
   private stopAt?: bigint
-  /** Factory children discovered but not yet committed; persisted with the next unit of work. */
-  private newChildren: { address: string; contract: string; block: bigint }[] = []
+  /** Factory children discovered but not yet committed; persisted with the unit of work that covers their block. */
+  private newChildren: Child[] = []
+  /** Late children found ahead of the cursor (pre-scan, cache replay); resolved by the chunk holding their link. */
+  private pendingLate: LateChild[] = []
+  /** Coverage for fetched late history, written with the unit of work that covers `block`. */
+  private lateCoverage: { filters: Filter[]; from: bigint; to: bigint; block: bigint }[] = []
   /** Block before the earliest start; setup runs here. */
   private setupBlock = 0n
 
@@ -270,6 +330,14 @@ class ChainSync {
     this.rangeEstimate = this.cfg.initialBlockRange
     this.rpc = new HttpRpc({ urls: Array.isArray(config.rpc) ? config.rpc : [config.rpc], maxResponseBytes: config.maxResponseBytes ?? 8 * 1024 * 1024, outageMs: config.rpcOutageMs ?? 300_000, log: (m) => this.log(m) })
     this.placements = placements(ix.contracts, name)
+    for (const p of this.placements) {
+      const f = p.factory
+      if (!f) continue
+      if (f.addresses.length === 0 && !f.contract) throw new Error(`contract ${p.contract}: factory needs an address or a contract`)
+      if (f.contract !== undefined && !this.placements.some((x) => x.contract === f.contract)) throw new Error(`contract ${p.contract}: factory contract ${f.contract} is not configured on chain ${name}`)
+      if (f.history !== 'full' && f.history !== 'fromDiscovery') throw new Error(`contract ${p.contract}: factory.history must be 'full' or 'fromDiscovery'`)
+      if (!f.event.inputs.some((i) => i.name === f.parameter)) throw new Error(`contract ${p.contract}: factory.parameter ${f.parameter} is not an input of ${f.event.name}`)
+    }
     this.stopAt = config.stopAtBlock === undefined ? undefined : BigInt(config.stopAtBlock)
   }
   private get store() {
@@ -290,38 +358,92 @@ class ChainSync {
 
   // ---------------------------------------------------------------- setup
 
-  private buildSources(children: { address: string; contract: string; block: bigint }[]) {
+  private buildSources(children: Child[]) {
     this.sources.clear()
     this.factories.clear()
+    this.specsByParent.clear()
+    for (const p of this.placements) {
+      if (!p.factory) continue
+      const spec: FactorySpec = { child: p.contract, selector: toEventSelector(p.factory.event), event: p.factory.event, parameter: p.factory.parameter, full: p.factory.history === 'full', start: p.startBlock }
+      for (const a of p.factory.addresses) this.addWatch(a, { spec, from: spec.start })
+      if (p.factory.contract !== undefined) this.specsByParent.set(p.factory.contract, [...(this.specsByParent.get(p.factory.contract) ?? []), spec])
+    }
     for (const p of this.placements) {
       const src: Source = { contract: p.contract, start: p.startBlock, end: p.endBlock ?? MAX_BLOCK, covFrom: p.startBlock, selectors: this.selectorsFor(p) }
-      if (p.factory) {
-        const f = p.factory.address.toLowerCase()
-        this.factories.set(f, [...(this.factories.get(f) ?? []), { contract: p.contract, selector: toEventSelector(p.factory.event), event: p.factory.event, parameter: p.factory.parameter, start: src.start }])
+      for (const a of p.address) {
+        this.addSource(a, src)
+        this.watchAs(a, p.contract, p.startBlock)
       }
-      for (const a of p.address) this.addSource(a, src)
     }
-    for (const child of children) this.addChild(child.address, child.contract, child.block)
+    for (const child of children) {
+      const p = this.placement(child.contract)
+      if (p) this.addChild(child.address, child.contract, this.childCovFrom(p, child.block), child.block)
+    }
   }
   private async reloadSources() {
     this.newChildren = []
+    this.pendingLate = []
+    this.lateCoverage = []
     this.buildSources(await this.store.children(this.id))
   }
+  private get hasFullHistory() {
+    return this.placements.some((p) => p.factory?.history === 'full')
+  }
+  private placement(contract: string) {
+    return this.placements.find((x) => x.contract === contract)
+  }
+  /** First block of a child's events, for a child linked at `block`. */
+  private childCovFrom(p: Placement, block: bigint) {
+    return p.factory?.history === 'full' || block < p.startBlock ? p.startBlock : block
+  }
   private selectorsFor(p: Placement) {
-    const selectors = new Map<string, AbiEvent>()
+    let selectors = this.selectorCache.get(p.contract)
+    if (selectors) return selectors
+    selectors = new Map<string, AbiEvent>()
     for (const item of p.abi) if (item.type === 'event' && this.ix.hasHandler(`${p.contract}:${item.name}`)) selectors.set(toEventSelector(item), item)
+    this.selectorCache.set(p.contract, selectors)
     return selectors
   }
   private addSource(address: string, src: Source) {
     this.sources.set(address, [...(this.sources.get(address) ?? []), src])
   }
-  private addChild(address: string, contract: string, createdAt: bigint) {
+  private addWatch(address: string, w: FactoryWatch) {
+    this.factories.set(address, [...(this.factories.get(address) ?? []), w])
+  }
+  /** `address` belongs to `contract` from `covFrom`: watch it for every factory spec that names that contract. */
+  private watchAs(address: string, contract: string, covFrom: bigint, after?: Pos) {
+    for (const spec of this.specsByParent.get(contract) ?? []) this.addWatch(address, { spec, from: covFrom > spec.start ? covFrom : spec.start, parent: contract, after })
+  }
+  /**
+   * Add a child source stored at `block` (and its factory watches if its contract is a factory).
+   * Returns 'new', or 'lowered' when a known child, not yet processed, turns out to be linked
+   * earlier than first seen (a later discovery round found the earlier link).
+   */
+  private addChild(address: string, contract: string, covFrom: bigint, block: bigint, after?: Pos): 'new' | 'lowered' | false {
     const a = address.toLowerCase()
-    if (this.sources.get(a)?.some((s) => s.contract === contract)) return false
-    const p = this.placements.find((x) => x.contract === contract)
+    const p = this.placement(contract)
     if (!p) return false
-    this.addSource(a, { contract, start: p.startBlock, end: p.endBlock ?? MAX_BLOCK, covFrom: createdAt > p.startBlock ? createdAt : p.startBlock, selectors: this.selectorsFor(p) })
-    return true
+    const known = this.sources.get(a)?.find((s) => s.contract === contract)
+    if (known) {
+      // Only before anything at the earlier block was applied, and never for a late child or a static address.
+      if (after || known.after || known.block === undefined || block >= known.block || block <= this.cursor) return false
+      known.block = block
+      if (covFrom < known.covFrom) {
+        known.covFrom = covFrom
+        for (const w of this.factories.get(a) ?? []) if (w.parent === contract) w.from = covFrom > w.spec.start ? covFrom : w.spec.start
+      }
+      return 'lowered'
+    }
+    this.addSource(a, { contract, start: p.startBlock, end: p.endBlock ?? MAX_BLOCK, covFrom, selectors: this.selectorsFor(p), after, block })
+    this.watchAs(a, contract, covFrom, after)
+    return 'new'
+  }
+  /** Topics a late child's history is fetched for: its handled events and the factory events it is watched for. */
+  private lateTopics(k: LateChild) {
+    const topics = new Set<string>()
+    for (const s of this.sources.get(k.address) ?? []) if (s.contract === k.contract) for (const t of s.selectors.keys()) topics.add(t)
+    for (const w of this.factories.get(k.address) ?? []) if (w.parent === k.contract) topics.add(w.spec.selector)
+    return topics
   }
 
   /** Address + topic0 filter for a block range. */
@@ -330,7 +452,7 @@ class ChainSync {
     const topics = new Set<string>()
     for (const [a, srcs] of this.sources) {
       for (const s of srcs) {
-        if (s.start <= to && s.end >= from && s.selectors.size > 0) {
+        if (s.covFrom <= to && s.end >= from && s.selectors.size > 0) {
           addresses.add(a)
           for (const t of s.selectors.keys()) topics.add(t)
         }
@@ -338,9 +460,9 @@ class ChainSync {
     }
     for (const [a, fs] of this.factories) {
       for (const f of fs) {
-        if (f.start <= to) {
+        if (f.from <= to) {
           addresses.add(a)
-          topics.add(f.selector)
+          topics.add(f.spec.selector)
         }
       }
     }
@@ -350,8 +472,8 @@ class ChainSync {
   /** Topics needed from one address over a block range. */
   private topicsOf(address: string, from: bigint, to: bigint) {
     const topics = new Set<string>()
-    for (const s of this.sources.get(address) ?? []) if (s.start <= to && s.end >= from) for (const t of s.selectors.keys()) topics.add(t)
-    for (const f of this.factories.get(address) ?? []) if (f.start <= to) topics.add(f.selector)
+    for (const s of this.sources.get(address) ?? []) if (s.covFrom <= to && s.end >= from) for (const t of s.selectors.keys()) topics.add(t)
+    for (const f of this.factories.get(address) ?? []) if (f.from <= to) topics.add(f.spec.selector)
     return topics
   }
 
@@ -365,7 +487,7 @@ class ChainSync {
       else { if (from < f.from) f.from = from; if (to > f.to) f.to = to }
     }
     for (const [a, srcs] of this.sources) for (const s of srcs) for (const t of s.selectors.keys()) add(a, t, s.covFrom, s.end)
-    for (const [a, fs] of this.factories) for (const f of fs) add(a, f.selector, f.start, MAX_BLOCK)
+    for (const [a, fs] of this.factories) for (const f of fs) add(a, f.spec.selector, f.from, MAX_BLOCK)
     return [...out.values()]
   }
 
@@ -374,7 +496,7 @@ class ChainSync {
     return {
       id: this.id,
       finality: this.cfg.finality ?? 'finalized',
-      contracts: this.placements.map((p) => [p.contract, p.address, p.factory?.address, p.factory?.parameter, p.factory?.event, String(p.startBlock), String(p.endBlock), p.abi]),
+      contracts: this.placements.map((p) => [p.contract, p.address, p.factory && [p.factory.addresses, p.factory.contract ?? null, p.factory.parameter, p.factory.event, p.factory.history], String(p.startBlock), String(p.endBlock), p.abi]),
     }
   }
 
@@ -394,7 +516,7 @@ class ChainSync {
       }
     }
     const minStart = this.placements.reduce((m, p) => (p.startBlock < m ? p.startBlock : m), MAX_BLOCK)
-    const staticAddrs = this.placements.flatMap((p) => [...p.address, ...(p.factory ? [p.factory.address] : [])])
+    const staticAddrs = [...new Set(this.placements.flatMap((p) => [...p.address, ...(p.factory?.addresses ?? [])]))]
     const urls = Array.isArray(this.cfg.rpc) ? this.cfg.rpc : [this.cfg.rpc]
     // Endpoints that are down or reject requests (dead key, inactive app) are left out of this run.
     this.rpc.useUrls(await preflight({ urls, chainId: this.id, startBlock: minStart, addresses: staticAddrs, log: (m) => this.log(m) }))
@@ -421,7 +543,10 @@ class ChainSync {
     const backfillTo = this.stopAt !== undefined && this.stopAt < this.finalized ? this.stopAt : this.finalized
     await this.replayFromCache(backfillTo)
     this.phase = 'backfill'
-    if (this.cursor < backfillTo) await this.backfill(this.cursor + 1n, backfillTo)
+    if (this.cursor < backfillTo) {
+      await this.prescan(backfillTo)
+      await this.backfill(this.cursor + 1n, backfillTo)
+    }
     if (this.stopAt !== undefined && this.cursor >= this.stopAt) {
       this.phase = 'stopped'
       this.log(`reached stopAtBlock ${this.stopAt}`)
@@ -628,19 +753,62 @@ class ChainSync {
     return { logs: trim ? out.filter((l) => BigInt(l.blockNumber) <= to) : out, to }
   }
 
+  /** eth_getLogs for one block by hash, in batches of 500 addresses. */
+  private async logsByHash(hash: `0x${string}`, addresses: string[], topics: string[], n: bigint): Promise<RawLog[]> {
+    const out: RawLog[] = []
+    for (let i = 0; i < addresses.length; i += 500) {
+      const logs = await this.rpc.request<RawLog[]>('eth_getLogs', [{ blockHash: hash, address: addresses.slice(i, i + 500), topics: [topics] }], { unlimited: true })
+      if (logs.some((l) => l.blockHash !== hash)) throw new Error(`eth_getLogs by hash returned logs from another block at ${n}`)
+      for (const l of logs) out.push(l)
+    }
+    return out
+  }
+
   /**
-   * Scan logs for factory events, register children, and fetch what the original request
-   * (`fetched`: address × topic0) didn't cover: new addresses, or new topics on an address
-   * that was already queried for something else.
+   * Scan logs for factory events, register children (recursively: a child can be a factory), and
+   * fetch what the original request (`fetched`: address × topic0) didn't cover: new addresses, or
+   * new topics on an address that was already queried for something else. Children whose history
+   * starts before `from` (late children) get it fetched and attached as late logs. Returns the
+   * range's logs plus late logs; applyRange orders them.
    */
   private async resolveChildren(logs: RawLog[], from: bigint, to: bigint, fetched: { addresses: string[]; topics: string[] }, byHash?: `0x${string}`): Promise<RawLog[]> {
     // Each request covers its address × topic product; a pair is covered if any request had both.
     const requests = [{ a: new Set(fetched.addresses), t: new Set(fetched.topics) }]
     const covered = (a: string, t: string) => requests.some((r) => r.a.has(a) && r.t.has(t))
     let all = logs
+    const late = new Map<string, RawLog>()
+    const addLate = (k: LateChild, l: RawLog) => {
+      const key = `${l.blockNumber}:${l.logIndex}:${k.contract}`
+      if (!late.has(key)) late.set(key, { ...l, at: k.at, lateFor: k.contract })
+    }
+    // Late children found ahead of time (pre-scan, cache replay) whose link is in this range.
+    const kids: (LateChild & { done?: boolean })[] = this.pendingLate.filter((k) => k.at[0] >= from && k.at[0] <= to)
+    if (kids.length) this.pendingLate = this.pendingLate.filter((k) => k.at[0] < from || k.at[0] > to)
     for (let round = 0; ; round++) {
       // Always compare: a child discovered by an earlier chunk may postdate this range's request.
-      this.registerChildren(all)
+      for (const k of this.registerChildren(sortLogs(all), from)) kids.push(k)
+      // Late children: everything of theirs before the log that linked them goes right after it.
+      for (;;) {
+        const fresh = kids.filter((k) => !k.done)
+        for (const k of fresh) k.done = true
+        await this.fetchHistory(fresh.filter((k) => k.covFrom < from), from - 1n, addLate)
+        if (kids.length) {
+          const byAddress = new Map<string, RawLog[]>()
+          for (const l of all) {
+            const a = l.address.toLowerCase()
+            const list = byAddress.get(a)
+            if (list) list.push(l)
+            else byAddress.set(a, [l])
+          }
+          for (const k of kids) {
+            const topics = this.lateTopics(k)
+            for (const l of byAddress.get(k.address) ?? []) if (cmpPos(posOf(l), k.at) < 0 && topics.has(l.topics[0]!)) addLate(k, l)
+          }
+        }
+        const more = this.registerChildren(sortLogs([...late.values()]), from)
+        for (const k of more) kids.push(k)
+        if (fresh.length === 0 && more.length === 0) break
+      }
       const missing: string[] = []
       const topics = new Set<string>()
       for (const a of this.filterFor(from, to).addresses) {
@@ -649,27 +817,74 @@ class ChainSync {
         missing.push(a)
         for (const t of need) topics.add(t)
       }
-      if (missing.length === 0) return all
-      if (round >= 20) throw new Error(`factory children at ${from}-${to} kept multiplying; giving up`)
-      const extra = byHash
-        ? await this.rpc.request<RawLog[]>('eth_getLogs', [{ blockHash: byHash, address: missing, topics: [[...topics]] }], { unlimited: true })
-        : await this.getLogs(from, to, missing, [...topics])
-      if (byHash && extra.some((l) => l.blockHash !== byHash)) throw new Error(`eth_getLogs by hash returned logs from another block (${from})`)
+      if (missing.length === 0) return late.size ? [...all, ...late.values()] : all
+      // Each round fetches pairs no earlier round covered, so this ends; the bound only guards against bugs.
+      if (round >= 10_000) throw new Error(`factory children at ${from}-${to} did not settle; giving up`)
+      const extra = byHash ? await this.logsByHash(byHash, missing, [...topics], from) : await this.getLogs(from, to, missing, [...topics])
       requests.push({ a: new Set(missing), t: topics })
       all = [...all, ...extra]
     }
   }
 
-  /** Register factory children in memory; they are persisted with the unit of work that commits them. */
-  private registerChildren(logs: RawLog[]) {
+  /**
+   * Fetch late children's history over [covFrom, upTo] and hand each log to `add`. Also queues
+   * coverage for it (the logs reach the shared cache with the unit that applies them).
+   */
+  private async fetchHistory(kids: LateChild[], upTo: bigint, add: (k: LateChild, l: RawLog) => void) {
+    const groups = new Map<bigint, LateChild[]>()
+    for (const k of kids) groups.set(k.covFrom, [...(groups.get(k.covFrom) ?? []), k])
+    for (const [lo, group] of groups) {
+      const topicsOf = new Map(group.map((k) => [k, this.lateTopics(k)]))
+      const addresses = [...new Set(group.map((k) => k.address))]
+      const topics = [...new Set(group.flatMap((k) => [...topicsOf.get(k)!]))]
+      if (topics.length === 0) continue
+      const logs = await this.getLogs(lo, upTo, addresses, topics)
+      // Above finality these must be the fork being indexed (the caller checks the range's own blocks).
+      const unfinal = [...new Set(logs.filter((l) => BigInt(l.blockNumber) > this.finalized).map((l) => l.blockNumber))]
+      if (unfinal.length) {
+        const hs = await this.rpc.batch<RawHeader>(unfinal.map((n) => ({ method: 'eth_getBlockByNumber', params: [n, false] })))
+        const canonical = new Map(unfinal.map((n, i) => [n, hs[i] instanceof RpcError ? undefined : (hs[i] as RawHeader | null)?.hash]))
+        if (logs.some((l) => canonical.has(l.blockNumber) && canonical.get(l.blockNumber) !== l.blockHash)) throw new RpcError(`child history at ${lo}-${upTo} changed while fetching (reorg in flight?)`, -1, 'eth_getLogs')
+      }
+      for (const l of logs) for (const k of group) if (l.address.toLowerCase() === k.address && topicsOf.get(k)!.has(l.topics[0]!)) add(k, l)
+      const filters: Filter[] = group.flatMap((k) => [...topicsOf.get(k)!].map((t) => ({ key: `${k.address}:${t}`, address: k.address, topic: t, from: lo, to: MAX_BLOCK })))
+      this.lateCoverage.push({ filters, from: lo, to: upTo, block: upTo + 1n })
+    }
+  }
+
+  /**
+   * Register factory children linked by `logs` (in chain order) in memory; they are persisted with
+   * the unit of work that covers their block, or into `persistNow` when given (pre-scan and cache
+   * replay, which only see finalized blocks). Regular logs below `boundary` are skipped: their
+   * children are already known. A child whose history starts before `boundary`, or one linked by a
+   * late log, is late; those are returned.
+   */
+  private registerChildren(logs: RawLog[], boundary: bigint, persistNow?: Child[]): LateChild[] {
+    const late: LateChild[] = []
     for (const l of logs) {
-      for (const f of this.factories.get(l.address.toLowerCase()) ?? []) {
-        if (l.topics[0] !== f.selector) continue
-        const { args } = decodeEventLog({ abi: [f.event], topics: l.topics as any, data: l.data }) as any
-        const child = String(args[f.parameter]).toLowerCase()
-        if (this.addChild(child, f.contract, BigInt(l.blockNumber))) this.newChildren.push({ address: child, contract: f.contract, block: BigInt(l.blockNumber) })
+      const watches = this.factories.get(l.address.toLowerCase())
+      if (!watches) continue
+      const pos = posOf(l)
+      if (!l.at && pos[0] < boundary) continue
+      for (const w of watches) {
+        if (l.topics[0] !== w.spec.selector || pos[0] < w.from) continue
+        // A late log only links for the contract it was fetched for; a regular one only after a late factory's link.
+        if (l.at ? w.parent !== l.lateFor : w.after && cmpPos(pos, w.after) < 0) continue
+        const { args } = decodeEventLog({ abi: [w.spec.event], topics: l.topics as any, data: l.data }) as any
+        const child = String(args[w.spec.parameter]).toLowerCase()
+        if (child === ZERO_ADDRESS) continue // e.g. a parent unlinking its child
+        const p = this.placement(w.spec.child)!
+        const covFrom = this.childCovFrom(p, pos[0])
+        const at = l.at ?? (covFrom < boundary ? pos : undefined)
+        // A late child is stored at the block it was delivered in, so a reorg of that block drops it.
+        const rec = { address: child, contract: w.spec.child, block: at ? at[0] : pos[0] }
+        const r = this.addChild(child, w.spec.child, covFrom, rec.block, at)
+        if (!r) continue
+        ;(persistNow && !at ? persistNow : this.newChildren).push(rec)
+        if (r === 'new' && at) late.push({ address: child, contract: w.spec.child, at, covFrom })
       }
     }
+    return late
   }
 
   // ---------------------------------------------------------------- processing
@@ -709,14 +924,15 @@ class ChainSync {
   private async applyRange(to: bigint, logs: RawLog[], hashes: [bigint, string][], opts: { cache?: boolean; cover?: boolean } = {}) {
     const cacheLogs = opts.cache ?? true
     const cover = opts.cover ?? true
-    logs.sort((a, b) => (BigInt(a.blockNumber) === BigInt(b.blockNumber) ? Number(a.logIndex) - Number(b.logIndex) : BigInt(a.blockNumber) < BigInt(b.blockNumber) ? -1 : 1))
+    sortLogs(logs)
     const seen = new Set<string>()
     logs = logs.filter((l) => {
-      const k = `${l.blockNumber}:${l.logIndex}`
+      const k = `${BigInt(l.blockNumber)}:${Number(l.logIndex)}:${l.lateFor ?? ''}`
       if (seen.has(k)) return false
       seen.add(k)
       return true
     })
+    const cached = new Set<string>()
     await this.ensureTimestamps(logs)
     try {
       await this.ix.lock.run(async () => {
@@ -726,9 +942,11 @@ class ChainSync {
           for (const l of logs) {
             if (l.removed) throw new Error('received removed log')
             const block = BigInt(l.blockNumber)
-            s.currentBlock = block
+            // A late log's writes belong to the block that delivered it: a reorg of that block reverts them.
+            s.currentBlock = l.at ? l.at[0] : block
             for (const src of this.sources.get(l.address.toLowerCase()) ?? []) {
-              if (block < src.start || block > src.end) continue
+              if (block < src.start || block > src.end || block < src.covFrom) continue
+              if (l.lateFor !== undefined ? src.contract !== l.lateFor : src.after && cmpPos(posOf(l), src.after) < 0) continue
               const abiEvent = src.selectors.get(l.topics[0]!)
               if (!abiEvent) continue
               const handlers = this.ix.handlersFor(`${src.contract}:${abiEvent.name}`)
@@ -747,11 +965,21 @@ class ChainSync {
               for (const h of handlers) await h(ctx)
               this.metrics.logs++
             }
-            if (cacheLogs) s.putLog(toLogRow(l))
+            const key = `${block}:${Number(l.logIndex)}`
+            if (cacheLogs && !cached.has(key)) {
+              cached.add(key)
+              s.putLog(toLogRow(l))
+            }
           }
           for (const [n, h] of hashes) await s.putBlockHash(this.id, n, h)
-          const children = this.newChildren
-          for (const c of children) await s.putChild(this.id, c.address, c.contract, c.block)
+          const children = this.newChildren.filter((c) => c.block <= to)
+          await s.putChildren(this.id, children)
+          // Late history is complete in the cache from its first block; the finalized part is in `_logs` now.
+          const lateCov = this.lateCoverage.filter((c) => c.block <= to)
+          if (cacheLogs && cover) for (const c of lateCov) {
+            const hi = c.to < this.finalized ? c.to : this.finalized
+            if (hi >= c.from) await s.extendCoverage(this.id, c.filters, c.from, hi)
+          }
           // The part of this range at or below finality is now complete in the shared log cache.
           const fin = to < this.finalized ? to : this.finalized
           const cachedTo = s.getCachedTo(this.id)
@@ -762,7 +990,8 @@ class ChainSync {
           await s.setCursor(this.id, to)
           await s.commit()
           this.cursor = to
-          this.newChildren = this.newChildren.slice(children.length)
+          this.newChildren = this.newChildren.filter((c) => !children.includes(c))
+          this.lateCoverage = this.lateCoverage.filter((c) => !lateCov.includes(c))
         } catch (e) {
           s.rollback()
           throw e
@@ -809,6 +1038,46 @@ class ChainSync {
   }
 
   // ---------------------------------------------------------------- phase 1: backfill
+
+  /**
+   * With `history: 'full'` factories, find every child linked up to `to` before any handler runs, so
+   * backfill applies each child's whole history in chain order. Scans only factory events, repeating
+   * for newly found factories (recursion) until no new children appear. Blocks are finalized, so the
+   * children are stored right away (a restart doesn't rediscover them as late).
+   */
+  private async prescan(to: bigint) {
+    if (!this.hasFullHistory) return
+    const t0 = Date.now()
+    const rpc0 = this.totalRequests()
+    const boundary = this.cursor + 1n
+    const persist: Child[] = []
+    const scanned = new Set<FactoryWatch>()
+    let late = 0
+    for (;;) {
+      const groups = new Map<bigint, { addresses: Set<string>; topics: Set<string> }>()
+      for (const [address, ws] of this.factories) {
+        for (const w of ws) {
+          if (scanned.has(w)) continue
+          scanned.add(w)
+          const lo = w.from > boundary ? w.from : boundary
+          if (lo > to) continue
+          const g = groups.get(lo) ?? { addresses: new Set(), topics: new Set() }
+          g.addresses.add(address)
+          g.topics.add(w.spec.selector)
+          groups.set(lo, g)
+        }
+      }
+      if (groups.size === 0) break
+      const logs: RawLog[] = []
+      for (const [lo, g] of groups) for (const l of await this.getLogs(lo, to, [...g.addresses], [...g.topics])) logs.push(l)
+      for (const k of this.registerChildren(sortLogs(logs), boundary, persist)) {
+        this.pendingLate.push(k)
+        late++
+      }
+    }
+    await this.store.putChildren(this.id, persist)
+    this.log(`factory pre-scan to block ${to}: ${new Set(persist.map((c) => `${c.address}:${c.contract}`)).size + late} children (${this.totalRequests() - rpc0} rpc requests, ${((Date.now() - t0) / 1000).toFixed(1)}s)`)
+  }
 
   private async backfill(from: bigint, to: bigint) {
     const t0 = Date.now()
@@ -1064,13 +1333,13 @@ class ChainSync {
       let logs: RawLog[] = []
       this.metrics.tipBlocks++
       if (!this.cfg.useBloom || bloomMayMatch(h.logsBloom, addresses, topics)) {
-        logs = await this.rpc.request<RawLog[]>('eth_getLogs', [{ blockHash: h.hash, address: addresses, topics: [topics] }], { unlimited: true })
-        if (logs.some((l) => l.blockHash !== h.hash)) throw new Error(`eth_getLogs by hash returned logs from another block at ${n}`)
+        logs = await this.logsByHash(h.hash, addresses, topics, n)
         logs = await this.resolveChildren(logs, n, n, { addresses, topics }, h.hash)
       } else {
         this.metrics.tipBlocksSkippedByBloom++
       }
-      for (const l of logs) { l.blockTimestamp = h.timestamp; l.tsTrusted = true }
+      // Late history (older blocks) gets its timestamps in applyRange.
+      for (const l of logs) if (l.blockHash === h.hash) { l.blockTimestamp = h.timestamp; l.tsTrusted = true }
       await this.applyRange(n, logs, [[n, h.hash]])
     }
     return 'ok'
@@ -1139,20 +1408,35 @@ class ChainSync {
   private async replayFromCache(limit: bigint) {
     const cached = await this.store.maxCoverage(this.id)
     if (cached === undefined) return
-    const X = cached < limit ? cached : limit
+    let X = cached < limit ? cached : limit
     if (X <= this.cursor) return
     this.phase = 'replaying'
     const t0 = Date.now()
     const rpc0 = this.totalRequests()
-    await this.fillGaps(X)
-    // Factory children may come from factory logs that were just fetched; register them, then fill their gaps too.
-    for (const [address, fs] of this.factories) {
-      for (const f of fs) {
-        const rows = await this.store.logsByAddress(this.id, address, f.start, X)
-        this.registerChildren(rows.map(rowToLog).filter((l) => l.topics[0] === f.selector))
+    // Factory children may come from factory logs that were just fetched; register them, then fill
+    // their gaps too, until no new children appear (recursive factories).
+    const boundary = this.cursor + 1n
+    const persist: Child[] = []
+    const scanned = new Set<FactoryWatch>()
+    for (;;) {
+      await this.fillGaps(X)
+      const logs: RawLog[] = []
+      for (const [address, ws] of this.factories) {
+        for (const w of ws) {
+          if (scanned.has(w)) continue
+          scanned.add(w)
+          const lo = w.from > boundary ? w.from : boundary
+          if (lo > X) continue
+          for (const r of await this.store.logsByAddress(this.id, address, lo, X)) if (r.topics[0] === w.spec.selector) logs.push(rowToLog(r))
+        }
       }
+      if (logs.length === 0) break
+      for (const k of this.registerChildren(sortLogs(logs), boundary, persist)) this.pendingLate.push(k)
     }
-    await this.fillGaps(X)
+    await this.store.putChildren(this.id, persist)
+    // Late children (only when resuming) need their history fetched: the fetching backfill takes over before their link.
+    for (const k of this.pendingLate) if (k.at[0] <= X) X = k.at[0] - 1n
+    if (X <= this.cursor) return
 
     let b = this.cursor
     while (b < X && !this.stopped) {
@@ -1466,14 +1750,18 @@ type RequireConstAbis<C> = string extends keyof C ? unknown : [LooseAbiContracts
 type BadFactory<P> = P extends { factory: { event: { inputs: readonly (infer I)[] }; parameter: infer X } }
   ? X extends (I extends { name?: infer Nm } ? Nm : never) ? false : true
   : false
-type BadFactoryContracts<C> = {
-  [N in keyof C]: C[N] extends { chain: string }
-    ? (BadFactory<C[N]> extends false ? never : N)
-    : C[N] extends { chain: infer M } ? ({ [K in keyof M]: BadFactory<M[K]> }[keyof M] extends false ? never : N) : never
-}[keyof C]
-type RequireValidFactories<C> = string extends keyof C ? unknown : [BadFactoryContracts<C>] extends [never]
+/** Factory placements whose `contract` isn't a contract of this config. */
+type BadFactoryContract<P, Names> = P extends { factory: { contract: infer X } } ? (X extends Names ? false : true) : false
+type PlacementsOf<T> = T extends { chain: string } ? T : T extends { chain: infer M } ? M[keyof M] : never
+type BadFactoryContracts<C> = { [N in keyof C]: BadFactory<PlacementsOf<C[N]>> extends false ? never : N }[keyof C]
+type BadFactoryParents<C> = { [N in keyof C]: BadFactoryContract<PlacementsOf<C[N]>, keyof C & string> extends false ? never : N }[keyof C]
+type RequireValidFactories<C> = string extends keyof C ? unknown : [BadFactoryContracts<C> | BadFactoryParents<C>] extends [never]
   ? unknown
-  : { contracts: { [N in BadFactoryContracts<C>]: { 'factory.parameter must name an input of factory.event': true } } }
+  : {
+      contracts: { [N in BadFactoryContracts<C>]: { 'factory.parameter must name an input of factory.event': true } } & {
+        [N in BadFactoryParents<C>]: { 'factory.contract must name a contract of this config': true }
+      }
+    }
 
 export function createIndexer<const S extends Schema, const Ch extends Record<string, ChainConfig>, const C extends Record<string, ContractConfig<Abi, Extract<keyof Ch, string>>>>(
   config: IndexerConfig<S, C, Ch> & RequireConstAbis<C> & RequireValidFactories<C>,

@@ -857,13 +857,23 @@ export class Store<S extends Schema = Schema> {
   async rpcCachePut(key: string, result: string) {
     await this.k.insertInto('_rpc_cache').values({ key, result }).onConflict((oc) => oc.doNothing()).execute()
   }
-  /** Buffered in the open unit of work if it belongs to `chainId` (so a failed chunk leaves no stray children). */
-  async putChild(chainId: number, address: string, contract: string, block: bigint) {
-    if (this.unitChain?.chainId === chainId) return void this.ops.push((q) => this.putChildNow(q, chainId, address, contract, block))
-    await this.fenced((q) => this.putChildNow(q, chainId, address, contract, block))
-  }
-  private async putChildNow(q: Exec, chainId: number, address: string, contract: string, block: bigint) {
-    await q.insertInto('_children').values({ build: this.id, chain_id: chainId, address: address.toLowerCase(), contract, block: Number(block) }).onConflict((oc) => oc.doNothing()).execute()
+  /**
+   * Record factory children. Buffered in the open unit of work if it belongs to `chainId` (so a failed
+   * chunk leaves no stray children), else written now. A child recorded again keeps its earliest block.
+   */
+  async putChildren(chainId: number, children: { address: string; contract: string; block: bigint }[]) {
+    if (children.length === 0) return
+    const rows = new Map<string, unknown[]>()
+    for (const c of children) {
+      const address = c.address.toLowerCase()
+      const k = `${address}|${c.contract}`
+      const prev = rows.get(k)
+      if (!prev || Number(c.block) < (prev[4] as number)) rows.set(k, [this.id, chainId, address, c.contract, Number(c.block)])
+    }
+    const write = (q: Exec) => this.bulkInsert(q, '_children', ['build', 'chain_id', 'address', 'contract', 'block'], ['text', 'int', 'text', 'text', 'int'], [...rows.values()],
+      sql`ON CONFLICT (build, chain_id, address, contract) DO UPDATE SET block = excluded.block WHERE excluded.block < ${sql.ref('_children.block')}`)
+    if (this.unitChain?.chainId === chainId) return void this.ops.push(write)
+    await this.fenced(write)
   }
   async children(chainId: number): Promise<{ address: string; contract: string; block: bigint }[]> {
     return (await this.k.selectFrom('_children').select(['address', 'contract', 'block']).where('build', '=', this.id).where('chain_id', '=', chainId).execute()).map((r) => ({ address: r.address, contract: r.contract, block: BigInt(r.block) }))
