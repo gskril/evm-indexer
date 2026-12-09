@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { createIndexer, createReader, generateTypes, PreflightError, RpcUnavailableError, t, table } from '../src/index.ts'
+import { createIndexer, createReader, generateTypes, PreflightError, readSnapshot, readSyncStatus, RpcUnavailableError, t, table } from '../src/index.ts'
 import { COUNTER, COUNTER2, counterAbi, INC, MockChain, type MockLog } from './mock-chain.ts'
 
 const A = '0x00000000000000000000000000000000000000a1'
@@ -667,9 +667,16 @@ test('two chains: one store, per-chain cursors; a reorg on one chain reverts onl
 
   for (let i = 0; i < 4; i++) { b.mine([{ who: B, amount: 5n }]); a.mine([{ who: B, amount: 1n }]) }
   await until(() => ix.chain('a').cursor === BigInt(a.head()) && ix.chain('b').cursor === BigInt(b.head()))
+  const beforeReorg = Date.now()
   b.reorg(3, [[{ who: A, amount: 1000n }], [], [], []])
   await until(() => ix.chain('b').metrics.reorgs > 0 && ix.chain('b').cursor === BigInt(b.head()))
   expect(ix.chain('a').metrics.reorgs).toBe(0)
+
+  // Freshness per chain, by name; the reorged chain's status was rewritten after the revert.
+  await until(() => ix.chain('a').cursor === BigInt(a.head()))
+  const sync = await readSyncStatus(ix.db)
+  expect(sync.chains.map((c) => [c.chainId, c.name, c.block, c.lagBlocks])).toEqual([[1001, 'a', BigInt(a.head()), 0], [1002, 'b', BigInt(b.head()), 0]])
+  expect(sync.chains[1]!.updatedAt!).toBeGreaterThanOrEqual(beforeReorg)
 
   const rows = await ix.db.selectFrom('counts').selectAll().orderBy('chainId').orderBy('who').execute()
   const expected = [...a.totals()].map(([who, total]) => ({ chainId: 1001, who, total })).concat([...b.totals()].map(([who, total]) => ({ chainId: 1002, who, total })))
@@ -725,6 +732,96 @@ test('typed reader decodes bigint/bool/json/int columns on both backends, from a
   const reader = createReader(rich, db)
   const viaReader = await reader.selectFrom('item').select(['id', 'amount', 'flag']).where('id', '=', r.id).executeTakeFirstOrThrow()
   expect(viaReader).toEqual({ id: r.id, amount: r.amount, flag: true })
+  await reader.destroy()
+})
+
+test('readSyncStatus: a separate reader sees the live build, its cursor, head and writer liveness', async () => {
+  const c = chain(30, every3)
+  const db = sharedDb()
+  const reader = createReader(schema, db)
+  expect(await readSyncStatus(reader)).toEqual({ liveBuild: null, heartbeatAt: null, writerAlive: false, chains: [] })
+
+  const ix = indexer(c, db)
+  await ix.start()
+  for (let i = 0; i < 3; i++) c.mine([{ who: A, amount: 5n }])
+  await until(() => ix.status().ready && at(ix) === BigInt(c.head()))
+  const t0 = Date.now()
+  const s = await readSyncStatus(reader)
+  expect(s.liveBuild).toBe(ix.status().instance)
+  expect(s.writerAlive).toBe(true)
+  expect(s.chains).toHaveLength(1)
+  const ch = s.chains[0]!
+  expect(ch).toMatchObject({ chainId: c.chainId, name: 'local', block: BigInt(c.head()), head: BigInt(c.head()), lagBlocks: 0 })
+  expect(t0 - ch.updatedAt!).toBeLessThan(5000)
+
+  // In one read-only snapshot, the rows match the reported block.
+  const snap = await readSnapshot(reader, ['incs'], async (trx) => Number((await trx.selectFrom('incs').select((eb) => eb.fn.countAll().as('c')).executeTakeFirstOrThrow()).c))
+  expect(snap.data).toBe(c.blocks.filter((b) => b.number <= Number(snap.sync.chains[0]!.block)).reduce((a, b) => a + b.logs.length, 0))
+
+  // A read-only transaction on the reader doesn't block the indexer's writes. (Postgres only here: on
+  // SQLite, connections to one file in one process share a lock, so this would wait on itself.)
+  if (PG) await reader.transaction().setAccessMode('read only').execute(async (trx) => {
+    await readSyncStatus(trx)
+    c.mine([{ who: B, amount: 1n }])
+    await until(() => at(ix) === BigInt(c.head()))
+  })
+
+  await ix.close()
+  const after = await readSyncStatus(reader)
+  expect(after.writerAlive).toBe(false)
+  expect(after.chains[0]!.block).toBe(BigInt(c.head()))
+  await reader.destroy()
+})
+
+test.skipIf(!PG)('readSnapshot (Postgres): a view swap during the snapshot waits, so rows and reported build match', async () => {
+  const c = chain(40, every3)
+  c.finalizedLag = 0
+  const db = sharedDb()
+  const ix1 = indexer(c, db)
+  await ix1.start()
+  await until(() => ix1.status().ready)
+  const reader = createReader(schema, db)
+  const admin = new SQL(PG!)
+  const sum = async (q: any) => (await q.selectFrom('incs').select('amount').execute()).reduce((a: bigint, r: any) => a + r.amount, 0n)
+  const oldSum = await sum(reader)
+
+  // A new build that writes different data (amounts x1000), so the two builds' rows are distinguishable.
+  const ix2 = createIndexer({
+    chains: { local: { id: c.chainId, rpc: c.url, tipDistance: 3, pollingIntervalMs: 30 } },
+    ...db, version: 'x1000', log: () => {}, schema,
+    contracts: { Counter: { abi: counterAbi, chain: 'local', address: COUNTER, startBlock: 0 } },
+  })
+  ix2.on('Counter:Inc', async ({ event, db }) => {
+    await db.insert('incs', { id: event.id, who: event.args.who, amount: event.args.amount * 1000n, block: event.block.number })
+  })
+  indexers.push(ix2)
+
+  const { sync, data } = await readSnapshot(reader, ['incs'], async (trx) => {
+    void ix2.start()
+    // Wait until the swap is queued behind this transaction's lock (or, without the lock, has
+    // already happened), then read.
+    const waiting = async () => Number((await admin`SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted`)[0].n)
+    const swapped = () => ix2.status().instance !== null && ix2.status().liveBuild === ix2.status().instance
+    const t0 = Date.now()
+    while (!swapped() && (await waiting()) === 0) { if (Date.now() - t0 > 8000) throw new Error('swap never queued'); await Bun.sleep(20) }
+    return sum(trx)
+  })
+  expect(sync.liveBuild).toBe(ix1.status().instance)
+  expect(data).toBe(oldSum)
+
+  await until(() => ix2.status().ready, 15_000)
+  const after = await readSnapshot(reader, ['incs'], (trx) => sum(trx))
+  expect(after.sync.liveBuild).toBe(ix2.status().instance)
+  expect(after.data).toBe(oldSum * 1000n)
+  await reader.destroy()
+  await admin.close()
+}, 30_000)
+
+test('readSnapshot / readSyncStatus before any indexer ran', async () => {
+  const reader = createReader(schema, sharedDb())
+  // Outside a transaction: an empty status. readSnapshot: the views don't exist, so it throws.
+  expect((await readSyncStatus(reader)).liveBuild).toBeNull()
+  await expect(readSnapshot(reader, ['incs'], (trx) => trx.selectFrom('incs').selectAll().execute())).rejects.toThrow()
   await reader.destroy()
 })
 
