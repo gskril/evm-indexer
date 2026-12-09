@@ -95,6 +95,8 @@ const FORMAT = '4'
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/
 const PG_TYPE: Record<ColumnKind, string> = { text: 'text', hex: 'text', bigint: 'numeric(78,0)', int: 'bigint', bool: 'boolean', json: 'jsonb' }
 const PG_ARRAY: Record<ColumnKind, [string, string]> = { text: ['text[]', ''], hex: ['text[]', ''], bigint: ['numeric[]', ''], int: ['int8[]', ''], bool: ['boolean[]', ''], json: ['text[]', '::jsonb'] }
+/** Column kinds whose values have no size bound, so can outgrow a Postgres btree entry. */
+const UNBOUNDED = new Set<ColumnKind>(['text', 'hex', 'json'])
 const LOG_COLS = ['chain_id', 'block', 'log_index', 'block_hash', 'ts', 'tx_hash', 'address', 'topics', 'data'] as const
 const LOG_KINDS: ColumnKind[] = ['int', 'int', 'int', 'text', 'int', 'text', 'text', 'text', 'text']
 
@@ -262,10 +264,27 @@ export class Store<S extends Schema = Schema> {
         ct = ct.addColumn(c, sql.raw(type) as any, (b) => (col.isNotNull ? b.notNull() : b))
       }
       await ct.addPrimaryKeyConstraint(`${this.phys(name)}_pk`.slice(0, 60), def.primaryKey as any).execute()
+      const nameOf = (s: string) => (s.length > 60 ? `${this.phys(name).slice(0, 40)}_${hashStr(s)}` : s)
       for (const idx of def.indexes as string[][]) {
-        let iname = `${this.phys(name)}_${idx.join('_')}`
-        if (iname.length > 60) iname = `${this.phys(name).slice(0, 40)}_${hashStr(iname)}`
-        await ddl.createIndex(iname).ifNotExists().on(this.phys(name)).columns(idx).execute()
+        const base = `${this.phys(name)}_${idx.join('_')}`
+        const unbounded = pg ? idx.filter((c) => UNBOUNDED.has(def.columns[c]!.kind as ColumnKind)) : []
+        if (unbounded.length === 0) {
+          await ddl.createIndex(nameOf(base)).ifNotExists().on(this.phys(name)).columns(idx).execute()
+          continue
+        }
+        // A Postgres btree entry can't exceed ~2.7 KB, so one long text/hex/json value (a spam token
+        // name, calldata) would fail the write and stop the indexer. Columns of those kinds get a hash
+        // index instead: no size limit, and it serves `=` / `in` lookups (not ranges or ORDER BY).
+        // Hash indexes are single-column, so a mixed index becomes a btree over its bounded columns
+        // plus one hash index per unbounded column. Both are named by their columns, so indexes that
+        // overlap share them. The planner combines them with a bitmap AND.
+        // Tables created by older versions have a btree under the plain name: replace it.
+        await sql`DROP INDEX IF EXISTS ${sql.id(this.pgSchema, nameOf(base))}`.execute(raw)
+        const bounded = idx.filter((c) => !unbounded.includes(c))
+        if (bounded.length) await ddl.createIndex(nameOf(`${this.phys(name)}_${bounded.join('_')}`)).ifNotExists().on(this.phys(name)).columns(bounded).execute()
+        for (const c of unbounded) {
+          await ddl.createIndex(nameOf(`${this.phys(name)}_${c}_hash`)).ifNotExists().on(this.phys(name)).using('hash').column(c).execute()
+        }
       }
     }
   }
