@@ -252,7 +252,7 @@ Railway setup for Postgres:
 
 - Bun only, because the indexer uses `bun:sqlite`, `Bun.SQL` and `Bun.serve`. The read side (`@gregskril/evm-indexer/schema` plus any Kysely dialect) also works in Node.
 - Use Bun 1.4 or later. On Bun 1.3, Postgres writes work, but a transaction can fail when its pooled connection reaches `pool.maxLifetime` (a Bun 1.3 bug).
-- Text and JSON values have NUL characters (`\u0000`) removed before they're stored, on both dialects, because Postgres can't store them. A text key with a NUL matches the same key without it.
+- Text and JSON values can't contain NUL (`\u0000`), because Postgres can't store it. Writes that contain one throw an error naming the column, on both dialects. Decide in the handler how to represent such strings, e.g. store a hash or an encoded form.
 - In SQLite, `bigint` columns are stored as fixed-width text so they sort correctly. In Postgres they're `numeric(78,0)`.
 - A database created by an earlier version of this library is rejected; start from a new database.
 - Table names are limited to 40 characters, so physical names stay within Postgres's 63-byte identifier limit.

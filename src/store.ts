@@ -566,14 +566,15 @@ export class Store<S extends Schema = Schema> {
       const t = kinds[c]
       if (!t) throw new Error(`unknown column ${table}.${c}`)
       if (v === undefined) continue
+      if ((t === 'text' || t === 'json') && hasNul(v)) throw nulError(table, c)
       out[c] = v === null ? null
         : t === 'bigint' ? BigInt(v as any)
         : t === 'bool' ? !!v
-        : t === 'json' ? JSON.parse(JSON.stringify(v, jsonStoreReplacer))
+        : t === 'json' ? JSON.parse(JSON.stringify(v, jsonReplacer))
         : t === 'hex' ? String(v).toLowerCase()
         : t === 'int' ? Number(v)
-        // Drivers bind lone surrogates as U+FFFD, and Postgres rejects NUL in text; normalize so keys match what's stored.
-        : t === 'text' && typeof v === 'string' ? textValue(v)
+        // Drivers bind lone surrogates as U+FFFD; normalize so keys match what's stored.
+        : t === 'text' && typeof v === 'string' ? wellFormed(v)
         : v
     }
     return out
@@ -1030,19 +1031,17 @@ const wellFormed = (s: string) => {
   return w.isWellFormed() ? s : w.toWellFormed()
 }
 /**
- * Postgres can't store U+0000 in text or jsonb, and on-chain strings (ENS names, text records) do contain it.
- * Strip it on every dialect, so SQLite and Postgres builds hold the same values.
+ * Postgres can't store U+0000 in text or jsonb, and on-chain strings (ENS names, text records) can contain it.
+ * Changing the value silently could make two different on-chain strings look the same, so reject it on every
+ * dialect and let the handler decide how to represent it.
  */
-const stripNul = (s: string) => (s.includes('\0') ? s.replaceAll('\0', '') : s)
-const textValue = (s: string) => wellFormed(stripNul(s))
-const jsonStoreReplacer = (k: string, v: unknown) => {
-  if (typeof v === 'string') return stripNul(v)
-  // Object keys too: jsonb rejects \u0000 anywhere.
-  if (v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).some((key) => key.includes('\0'))) {
-    return Object.fromEntries(Object.entries(v).map(([key, x]) => [stripNul(key), x]))
-  }
-  return jsonReplacer(k, v)
-}
+const nulError = (table: string, column: string) =>
+  new Error(`${table}.${column} contains a NUL character (U+0000), which Postgres can't store. Remove or encode it in the handler before writing.`)
+const hasNul = (v: unknown): boolean =>
+  typeof v === 'string' ? v.includes('\0')
+  : Array.isArray(v) ? v.some(hasNul)
+  : v !== null && typeof v === 'object' ? Object.entries(v).some(([k, x]) => k.includes('\0') || hasNul(x))
+  : false
 
 /** Primary keys read per query when building a key filter. */
 const KEY_SCAN_PAGE = 20_000

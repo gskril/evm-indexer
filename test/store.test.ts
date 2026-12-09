@@ -130,22 +130,16 @@ test('text keys with lone surrogates match the stored (U+FFFD) value', async () 
   await s.close()
 })
 
-test('NUL characters are stripped from text and json, and keys still match', async () => {
-  const d = db()
-  let s = await open(d)
-  await unit(s, async () => {
-    await s.insert('named', { name: 'a\0b', v: 1 })
-    await s.insert('doc', { id: 1, label: 'x\0', body: { 'k\0': ['v\0', 1], n: { s: '\0' } } })
-  })
-  expect((await s.find('doc', { id: 1 }))?.label).toBe('x')
-  await s.close()
-  s = await open(d) // fresh cache: reads come from the database
-  await unit(s, () => s.upsert('named', { name: 'a\0b', v: 0 }, (r) => ({ v: r.v + 1 })))
-  expect((await s.find('named', { name: 'ab' }))?.v).toBe(2)
-  expect((await s.find('named', { name: 'a\0b' }))?.v).toBe(2)
-  const doc = await s.find('doc', { id: 1 })
-  expect(doc?.label).toBe('x')
-  expect(doc?.body).toEqual({ k: ['v', 1], n: { s: '' } })
+test('NUL characters in text and json are rejected with the column name', async () => {
+  const s = await open(db())
+  s.begin(1, 1_000_000n)
+  await expect(s.insert('named', { name: 'a\0b', v: 1 })).rejects.toThrow('named.name contains a NUL character')
+  await expect(s.find('named', { name: 'a\0b' })).rejects.toThrow('named.name contains a NUL character')
+  await expect(s.insert('doc', { id: 1, label: 'x', body: { n: ['ok', { 'k\0': 1 }] } })).rejects.toThrow('doc.body contains a NUL character')
+  await expect(s.insert('doc', { id: 2, label: 'x', body: { n: { s: '\0' } } })).rejects.toThrow('doc.body contains a NUL character')
+  await s.insert('doc', { id: 3, label: 'no nul here', body: { n: ['\\0', 1] } })
+  await s.commit()
+  expect((await s.find('doc', { id: 3 }))?.body).toEqual({ n: ['\\0', 1] })
   await s.close()
 })
 
