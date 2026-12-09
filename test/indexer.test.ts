@@ -42,7 +42,7 @@ const schema = {
   totals: table({ who: t.hex().primaryKey(), total: t.bigint().notNull() }),
   incs: table({ id: t.text().primaryKey(), who: t.hex().notNull(), amount: t.bigint().notNull(), block: t.bigint().notNull() }),
 }
-const CHAIN_KEYS = new Set(['rpc', 'rpcOutageMs', 'ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'statusLogIntervalMs', 'initialBlockRange', 'maxChunkLogs', 'maxResponseBytes', 'concurrency', 'tipDistance', 'finality', 'useBloom'])
+const CHAIN_KEYS = new Set(['rpc', 'rpcOutage', 'ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'statusLogIntervalMs', 'initialBlockRange', 'maxChunkLogs', 'maxResponseBytes', 'concurrency', 'tipDistance', 'finality', 'useBloom'])
 function split(opts: Record<string, any>) {
   const chainOpts: Record<string, any> = {}
   const rest: Record<string, any> = {}
@@ -282,9 +282,9 @@ test('stop() during an RPC outage returns promptly and resolves done', async () 
   c.rpcDown = false
 }, 40_000)
 
-test('every RPC down for rpcOutageMs while live is fatal and rejects done', async () => {
+test('every RPC down for rpcOutage while live is fatal and rejects done', async () => {
   const c = chain(20, every3)
-  const ix = indexer(c, { rpcOutageMs: 1_000 })
+  const ix = indexer(c, { rpcOutage: 1 })
   await ix.start()
   c.rpcDown = true
   const e = await ix.done.then(() => undefined, (x) => x)
