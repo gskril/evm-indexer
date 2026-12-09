@@ -4,7 +4,7 @@
  *
  * No Bun or driver imports: works with any Kysely (Bun via `createReader`, Node via `pg`, ...).
  */
-import type { Kysely, Transaction } from 'kysely'
+import { type Kysely, PostgresAdapter, sql, type Transaction } from 'kysely'
 
 export type ChainSyncStatus = {
   chainId: number
@@ -40,17 +40,12 @@ type Any = Kysely<any> | Transaction<any>
  * Per-chain progress of the build the views point at, read from the indexer's bookkeeping tables.
  *
  * Pass the same `db` you query the views with (with `withSchema(...)` applied on Postgres if the
- * indexer uses a `databaseSchema`; `createReader` does that already). To get the block your rows
- * were read at, run this and your queries in one transaction:
+ * indexer uses a `databaseSchema`; `createReader` does that already). Returns an empty status
+ * (`liveBuild: null`) when no indexer has run against the database yet; inside a Postgres
+ * transaction that case throws instead, since the failed query aborts the transaction.
  *
- *   await db.transaction().setIsolationLevel('repeatable read').setAccessMode('read only').execute(async (trx) => {
- *     const sync = await readSyncStatus(trx)
- *     const rows = await trx.selectFrom('delegate').selectAll().execute()
- *   })
- *
- * Postgres needs `repeatable read` for that (each statement gets its own snapshot otherwise).
- * On SQLite (WAL), any transaction reads from one snapshot; `read only` keeps the reader from
- * taking the write lock with `createReader`'s dialect.
+ * To know the block a set of rows was read at, use `readSnapshot`, not this inside your own
+ * transaction: on Postgres a view swap can land between the two reads (see `readSnapshot`).
  *
  * @param opts.leaseMs the indexer's `leaseMs` (default 30s), used for `writerAlive`
  */
@@ -61,8 +56,9 @@ export async function readSyncStatus(db: Any, opts: { leaseMs?: number; now?: nu
   try {
     liveBuild = (await q.selectFrom('_meta').select('value').where('key', '=', 'live_build').executeTakeFirst())?.value ?? null
   } catch (e) {
-    // No indexer has run against this database (or schema) yet.
-    if (isMissingTable(e)) return none
+    // No indexer has run against this database (or schema) yet. A Postgres transaction is aborted
+    // by the failed query, so there the caller has to see the error, not an empty status.
+    if (isMissingTable(e) && !(q.isTransaction && isPostgres(q))) return none
     throw e
   }
   if (liveBuild === null) return none
@@ -106,8 +102,71 @@ export async function readSyncStatus(db: Any, opts: { leaseMs?: number; now?: nu
   return { liveBuild, heartbeatAt, writerAlive, chains }
 }
 
+/**
+ * Run `fn` against one consistent read-only snapshot, together with the sync status that snapshot
+ * reflects: `sync.chains[i].block` is exactly the block the rows `fn` reads are at.
+ *
+ *   const { sync, data } = await readSnapshot(db, ['delegate'], (trx) =>
+ *     trx.selectFrom('delegate').selectAll().orderBy('votes', 'desc').limit(10).execute())
+ *
+ * `tables` lists the views `fn` reads. On Postgres they are locked (ACCESS SHARE) before the
+ * snapshot is taken. Without that, a view swap committing mid-transaction would be visible: Postgres
+ * resolves a view's definition from the latest catalog, not the transaction's snapshot, so `fn`
+ * could read the new build's tables while the status still describes the old one. The lock only
+ * conflicts with the swap itself (DROP VIEW), which waits for the transaction and then retries;
+ * keep `fn` short. On SQLite the schema is part of the snapshot and `tables` is not needed.
+ *
+ * Throws if the views don't exist yet (no indexer has gone live on this database).
+ */
+export async function readSnapshot<DB, T>(
+  db: Kysely<DB>,
+  tables: readonly (keyof DB & string)[],
+  fn: (trx: Transaction<DB>, sync: SyncStatus) => Promise<T>,
+  opts: { leaseMs?: number } = {},
+): Promise<{ sync: SyncStatus; data: T }> {
+  const pg = isPostgres(db)
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await db.transaction().setIsolationLevel('repeatable read').setAccessMode('read only').execute(async (trx) => {
+        // LOCK is not a snapshot-taking statement, so the snapshot starts after the locks are held.
+        if (pg && tables.length) await sql`LOCK TABLE ${sql.raw(tables.map((t) => qualified(trx, t)).join(', '))} IN ACCESS SHARE MODE`.execute(trx)
+        const sync = await readSyncStatus(trx, opts)
+        return { sync, data: await fn(trx, sync) }
+      })
+    } catch (e) {
+      // Locking several views can deadlock with a swap that drops them in another order; Postgres
+      // breaks the deadlock by failing one side. Ours is safe to retry.
+      if (attempt < 2 && isDeadlock(e)) continue
+      throw e
+    }
+  }
+}
+
+/**
+ * A view's name as the query builder would write it: quoted, and schema-qualified by `withSchema`
+ * (which doesn't apply to identifiers inside raw `sql`).
+ */
+function qualified(db: Any, table: string) {
+  const compiled = (db as Kysely<any>).selectFrom(table).selectAll().compile().sql
+  const m = /^select \* from (.+)$/.exec(compiled)
+  if (!m) throw new Error(`readSnapshot: unexpected SQL for table ${table}: ${compiled}`)
+  return m[1]!
+}
+
+function isPostgres(db: Any) {
+  const a = db.getExecutor().adapter
+  // By name as well, in case the app's Kysely is a different copy from this package's.
+  return a instanceof PostgresAdapter || a.constructor?.name === 'PostgresAdapter'
+}
+
+/** Whether `e` carries this SQLSTATE: Bun.SQL puts it in `errno` (and its own code in `code`), `pg` in `code`. */
+const hasSqlState = (e: unknown, state: string) => {
+  const err = e as { code?: unknown; errno?: unknown }
+  return err?.code === state || err?.errno === state
+}
+const isDeadlock = (e: unknown) => hasSqlState(e, '40P01')
+
 const isMissingTable = (e: unknown) => {
-  const err = e as { code?: unknown; errno?: unknown; message?: unknown }
-  // Postgres undefined_table (Bun.SQL puts the SQLSTATE in `errno`, `pg` in `code`), or SQLite's message.
-  return err?.code === '42P01' || err?.errno === '42P01' || /no such table: _meta\b/.test(String(err?.message))
+  // Postgres undefined_table, or SQLite's message.
+  return hasSqlState(e, '42P01') || /no such table: _meta\b/.test(String((e as { message?: unknown })?.message))
 }

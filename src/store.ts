@@ -391,8 +391,8 @@ export class Store<S extends Schema = Schema> {
     return this.chainMeta(chainId, `cursor:${this.id}:${chainId}`, String(n))
   }
   /** Freshness for readers (`readSyncStatus`): the head seen and the time, committed with the cursor. */
-  setSyncInfo(chainId: number, name: string, head: bigint | undefined) {
-    return this.chainMeta(chainId, `sync:${this.id}:${chainId}`, JSON.stringify({ name, head: head === undefined ? null : String(head), at: Date.now() }))
+  setSyncInfo(chainId: number, sync: SyncInfo) {
+    return this.chainMeta(chainId, `sync:${this.id}:${chainId}`, syncValue(sync))
   }
   /** Highest block whose logs (for this instance's filters) are in the shared `_logs` cache. */
   getCachedTo(chainId: number) {
@@ -748,7 +748,8 @@ export class Store<S extends Schema = Schema> {
    * drop its unfinalized data for that chain past `block`, and set its cursor to
    * `block`. Shared caches only hold finalized data, so they are untouched.
    */
-  async revertTo(chainId: number, block: bigint): Promise<number> {
+  /** Revert this chain's writes above `block`. `sync` is recorded with the new cursor, for readers. */
+  async revertTo(chainId: number, block: bigint, sync?: SyncInfo): Promise<number> {
     const n = Number(block)
     let count = 0
     const touched = new Set<string>()
@@ -774,8 +775,9 @@ export class Store<S extends Schema = Schema> {
       await q.deleteFrom('_pending_logs').where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '>', n).execute()
       await q.deleteFrom('_blocks').where('build', '=', this.id).where('chain_id', '=', chainId).where('number', '>', n).execute()
       await q.deleteFrom('_children').where('build', '=', this.id).where('chain_id', '=', chainId).where('block', '>', n).execute()
-      const key = `cursor:${this.id}:${chainId}`
-      await q.insertInto('_meta').values({ key, value: String(block) }).onConflict((oc) => oc.column('key').doUpdateSet({ value: String(block) })).execute()
+      const meta: [string, string][] = [[`cursor:${this.id}:${chainId}`, String(block)]]
+      if (sync) meta.push([`sync:${this.id}:${chainId}`, syncValue(sync)])
+      for (const [key, value] of meta) await q.insertInto('_meta').values({ key, value }).onConflict((oc) => oc.column('key').doUpdateSet({ value })).execute()
     })
     // Again after commit: a filter built while the transaction was open saw the pre-revert rows.
     for (const t of touched) this.dropKeyFilter(t)
@@ -999,6 +1001,10 @@ export class Store<S extends Schema = Schema> {
     await sql`SELECT 1`.execute(this.base)
   }
 }
+
+/** What readers see about a chain's progress (`readSyncStatus`): its name and the head seen at the commit. */
+export type SyncInfo = { name: string; head: bigint | undefined }
+const syncValue = (s: SyncInfo) => JSON.stringify({ name: s.name, head: s.head === undefined ? null : String(s.head), at: Date.now() })
 
 const wellFormed = (s: string) => {
   const w = s as string & { isWellFormed(): boolean; toWellFormed(): string }

@@ -8,37 +8,27 @@
  *   DATABASE_URL=postgres://… bun examples/api/server.ts
  *
  * Env: DATABASE_URL (required: the indexer's database), DATABASE_SCHEMA (if the indexer sets one),
- * PORT (default 3000), PG_POOL_MAX (default 10, per instance), MAX_STALE_MS (default 120000).
+ * PORT (default 3000), PG_POOL_MAX (default 10, per instance), MAX_STALE_MS (default 120000),
+ * LEASE_MS (the indexer's `leaseMs`, default 30000).
  *
  * From Node, swap `createReader` for `new Kysely({ dialect: new PostgresDialect({ pool }), plugins: [new IndexerPlugin(schema)] })`
- * (both from `@gregskril/evm-indexer/schema` and `kysely`); `readSyncStatus` works the same.
+ * (both from `@gregskril/evm-indexer/schema` and `kysely`); `readSnapshot` and `readSyncStatus` work the same.
  */
-import { createReader, jsonReplacer, readSyncStatus, type SyncStatus } from '../../src/index.ts'
+import { sql } from 'kysely'
+
+import { createReader, jsonReplacer, readSnapshot, readSyncStatus, type SyncStatus } from '../../src/index.ts'
 import { schema } from '../zksync-governance/schema.ts'
 
 const env = process.env
 if (!env.DATABASE_URL) throw new Error('DATABASE_URL is required (the indexer\'s database)')
 const db = createReader(schema, { database: env.DATABASE_URL, databaseSchema: env.DATABASE_SCHEMA, max: Number(env.PG_POOL_MAX ?? 10) })
 const maxStaleMs = Number(env.MAX_STALE_MS ?? 120_000)
-
-type Db = typeof db
-type Trx = Parameters<Parameters<ReturnType<Db['transaction']>['execute']>[0]>[0]
-
-/**
- * Run the queries of one request against a single read-only snapshot, together with the sync
- * status, so the reported block is exactly the block the rows reflect (also across a view swap
- * during a deploy). Costs one transaction and three small primary-key reads per request.
- */
-async function snapshot<T>(fn: (trx: Trx) => Promise<T>): Promise<{ data: T; sync: SyncStatus }> {
-  return db.transaction().setIsolationLevel('repeatable read').setAccessMode('read only').execute(async (trx) => {
-    const sync = await readSyncStatus(trx)
-    return { data: await fn(trx), sync }
-  })
-}
+const leaseMs = Number(env.LEASE_MS ?? 30_000)
 
 function json(body: unknown, init: ResponseInit & { sync?: SyncStatus } = {}) {
   const headers = new Headers(init.headers)
   headers.set('content-type', 'application/json')
+  // This indexer has one chain. With several, report each (e.g. `x-indexed-block-<chainId>`).
   const chain = init.sync?.chains[0]
   if (chain) {
     // Clients (and caches/CDNs) can see how fresh the response is without parsing it.
@@ -49,19 +39,24 @@ function json(body: unknown, init: ResponseInit & { sync?: SyncStatus } = {}) {
   return new Response(JSON.stringify(body, jsonReplacer), { ...init, headers })
 }
 
-const page = (u: URL) => ({ limit: Math.min(Math.max(Number(u.searchParams.get('limit') ?? 20) || 20, 1), 100), offset: Math.max(Number(u.searchParams.get('offset') ?? 0) || 0, 0) })
+const int = (v: string | null, def: number, min: number, max: number) => {
+  const n = Math.floor(Number(v ?? def))
+  return Number.isFinite(n) ? Math.min(Math.max(n, min), max) : def
+}
+const page = (u: URL) => ({ limit: int(u.searchParams.get('limit'), 20, 1, 100), offset: int(u.searchParams.get('offset'), 0, 0, 100_000) })
 const routes: [RegExp, (m: RegExpMatchArray, u: URL) => Promise<Response>][] = [
-  // Liveness of this process and its database connection. Deliberately does NOT depend on the
-  // indexer: if the indexer stalls, the API keeps serving the last indexed state instead of
-  // every instance being pulled from the load balancer at once.
+  // Liveness of this process and its database connection only. Deliberately does NOT depend on the
+  // indexer (not even on its views existing, which takes until the first backfill is done): if the
+  // indexer stalls, the API keeps serving the last indexed state instead of every instance being
+  // pulled from the load balancer at once.
   [/^\/health$/, async () => {
-    await db.selectFrom('proposal').select('id').limit(1).execute()
+    await sql`SELECT 1`.execute(db)
     return json({ ok: true })
   }],
 
   // Freshness of the data, for dashboards, alerts and clients that want to show "as of block N".
   [/^\/sync$/, async () => {
-    const sync = await readSyncStatus(db)
+    const sync = await readSyncStatus(db, { leaseMs })
     const chain = sync.chains[0]
     const staleMs = chain?.updatedAt != null ? Date.now() - chain.updatedAt : null
     const stale = !sync.writerAlive || staleMs === null || staleMs > maxStaleMs
@@ -71,7 +66,7 @@ const routes: [RegExp, (m: RegExpMatchArray, u: URL) => Promise<Response>][] = [
 
   [/^\/proposals$/, async (_, u) => {
     const { limit, offset } = page(u)
-    const { data, sync } = await snapshot((trx) =>
+    const { data, sync } = await readSnapshot(db, ['proposal'], (trx) =>
       trx.selectFrom('proposal')
         .select(['id', 'title', 'proposer', 'createdAtTimestamp', 'startTimestamp', 'endTimestamp', 'forVotes', 'againstVotes', 'abstainVotes', 'queuedAtTimestamp', 'executedAtTimestamp', 'canceledAtTimestamp'])
         .orderBy('createdAtTimestamp', 'desc').limit(limit).offset(offset).execute(),
@@ -82,7 +77,7 @@ const routes: [RegExp, (m: RegExpMatchArray, u: URL) => Promise<Response>][] = [
   [/^\/proposals\/(\d+)$/, async (m, u) => {
     const id = BigInt(m[1]!)
     const { limit, offset } = page(u)
-    const { data, sync } = await snapshot(async (trx) => {
+    const { data, sync } = await readSnapshot(db, ['proposal', 'voteCastEvent'], async (trx) => {
       const proposal = await trx.selectFrom('proposal').selectAll().where('id', '=', id).executeTakeFirst()
       const votes = proposal
         ? await trx.selectFrom('voteCastEvent').select(['voter', 'support', 'weight', 'reason', 'timestamp', 'transaction'])
@@ -96,7 +91,7 @@ const routes: [RegExp, (m: RegExpMatchArray, u: URL) => Promise<Response>][] = [
 
   [/^\/delegates$/, async (_, u) => {
     const { limit, offset } = page(u)
-    const { data, sync } = await snapshot((trx) =>
+    const { data, sync } = await readSnapshot(db, ['account'], (trx) =>
       trx.selectFrom('account').select(['address', 'votes']).where('votes', '>', 0n).orderBy('votes', 'desc').limit(limit).offset(offset).execute(),
     )
     return json({ delegates: data }, { sync })
@@ -114,6 +109,9 @@ const server = Bun.serve({
       try {
         return await handler(m, u)
       } catch (e) {
+        // The indexer hasn't published views yet: undefined_table, or invalid_schema_name before it
+        // created its `databaseSchema` (Bun.SQL puts the SQLSTATE in `errno`).
+        if (['42P01', '3F000'].includes((e as { errno?: string }).errno!)) return json({ error: 'not indexed yet' }, { status: 503 })
         console.error(`${u.pathname}: ${(e as Error).message}`)
         return json({ error: 'internal error' }, { status: 500 })
       }
