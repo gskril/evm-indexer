@@ -35,7 +35,7 @@ import { bloomMayMatch } from './bloom.ts'
 import { Mutex, isPostgresUrl, type PgPoolOptions } from './dialects.ts'
 import { preflight, redact } from './preflight.ts'
 import { type HeadProbe, HeadWatcher, HttpRpc, type RawHeader, RpcError, RpcTransportError, RpcUnavailableError, hex, sleep } from './rpc.ts'
-import type { Database, Schema } from './schema.ts'
+import type { Database, Key, Schema } from './schema.ts'
 import { type Db, LeaseLostError, type LogRow, Store } from './store.ts'
 
 // ---------------------------------------------------------------- config types
@@ -196,6 +196,10 @@ export type HandlerContext<S extends Schema = Schema, Args = Record<string, any>
   client: ReadClient
 }
 export type Handler<S extends Schema = Schema, Args = Record<string, any>, Name extends string = string> = (ctx: HandlerContext<S, Args, Name>) => unknown
+/** A row a handler will look up: `[table, primary key]`. */
+export type RowRef<S extends Schema = Schema> = { [T in keyof S & string]: [T, Key<S[T]>] }[keyof S & string]
+/** Lists the rows a handler will read for an event, so a chunk loads them in batched queries first. */
+export type Prefetch<S extends Schema = Schema, Args = Record<string, any>, Name extends string = string> = (event: IndexedEvent<Args, Name>) => RowRef<S>[]
 export type SetupContext<S extends Schema = Schema> = { chain: { name: string; id: number }; db: Db<S>; block: bigint; client: ReadClient }
 /** Runs once per chain on a fresh instance, atomically, pinned to the block before that chain's start. */
 export type SetupFn<S extends Schema = Schema> = (ctx: SetupContext<S>) => unknown
@@ -984,28 +988,16 @@ class ChainSync {
         const s = this.store
         s.begin(this.id, this.finalized)
         try {
+          await this.prefetch(logs)
           for (const l of logs) {
             if (l.removed) throw new Error('received removed log')
             const block = BigInt(l.blockNumber)
             // A late log's writes belong to the block that delivered it: a reorg of that block reverts them.
             s.currentBlock = l.at ? l.at[0] : block
-            for (const src of this.sources.get(l.address.toLowerCase()) ?? []) {
-              if (block < src.start || block > src.end || block < src.covFrom) continue
-              if (l.lateFor !== undefined ? src.contract !== l.lateFor : src.after && cmpPos(posOf(l), src.after) < 0) continue
-              const abiEvent = src.selectors.get(l.topics[0]!)
-              if (!abiEvent) continue
+            for (const { src, abiEvent } of this.matches(l)) {
               const handlers = this.ix.handlersFor(`${src.contract}:${abiEvent.name}`)
               if (!handlers) continue
-              const { args } = decodeEventLog({ abi: [abiEvent], topics: l.topics as any, data: l.data, strict: true }) as any
-              const event: IndexedEvent = {
-                id: `${this.id}-${block}-${Number(l.logIndex)}`,
-                name: abiEvent.name,
-                contract: src.contract,
-                args,
-                log: { address: l.address as Address, logIndex: Number(l.logIndex), topics: l.topics, data: l.data },
-                block: { number: block, hash: l.blockHash, timestamp: BigInt(l.blockTimestamp!) },
-                transaction: { hash: l.transactionHash },
-              }
+              const event = this.toEvent(l, src.contract, abiEvent)
               const ctx: HandlerContext = { event, chain: { name: this.name, id: this.id }, db: s, client: { readContract: (p: any) => this.readContract(p, event.block) } as ReadClient }
               for (const h of handlers) await h(ctx)
               this.metrics.logs++
@@ -1050,6 +1042,54 @@ class ChainSync {
       await this.reloadSources()
       throw e
     }
+  }
+
+  /** The sources and ABI events a log is delivered to. */
+  private *matches(l: RawLog) {
+    const block = BigInt(l.blockNumber)
+    for (const src of this.sources.get(l.address.toLowerCase()) ?? []) {
+      if (block < src.start || block > src.end || block < src.covFrom) continue
+      if (l.lateFor !== undefined ? src.contract !== l.lateFor : src.after && cmpPos(posOf(l), src.after) < 0) continue
+      const abiEvent = src.selectors.get(l.topics[0]!)
+      if (abiEvent) yield { src, abiEvent }
+    }
+  }
+  private toEvent(l: RawLog, contract: string, abiEvent: AbiEvent): IndexedEvent {
+    const block = BigInt(l.blockNumber)
+    const { args } = decodeEventLog({ abi: [abiEvent], topics: l.topics as any, data: l.data, strict: true }) as any
+    return {
+      id: `${this.id}-${block}-${Number(l.logIndex)}`,
+      name: abiEvent.name,
+      contract,
+      args,
+      log: { address: l.address as Address, logIndex: Number(l.logIndex), topics: l.topics, data: l.data },
+      block: { number: block, hash: l.blockHash, timestamp: BigInt(l.blockTimestamp!) },
+      transaction: { hash: l.transactionHash },
+    }
+  }
+  /** Batch-load the rows that handlers with a `prefetch` will read in this chunk. */
+  private async prefetch(logs: RawLog[]) {
+    if (!this.ix.hasPrefetch) return
+    const refs = new Map<string, Record<string, unknown>[]>()
+    for (const l of logs) {
+      for (const { src, abiEvent } of this.matches(l)) {
+        const k = `${src.contract}:${abiEvent.name}`
+        const fn = this.ix.prefetchFor(k)
+        if (!fn) continue
+        let rows: RowRef[]
+        try {
+          rows = fn(this.toEvent(l, src.contract, abiEvent))
+        } catch (e) {
+          throw new Error(`prefetch for ${k} failed: ${(e as Error).message}`)
+        }
+        for (const [table, key] of rows) {
+          let list = refs.get(table)
+          if (!list) refs.set(table, (list = []))
+          list.push(key as Record<string, unknown>)
+        }
+      }
+    }
+    for (const [table, keys] of refs) await this.store.prefetch(table, keys)
   }
 
   private async runSetup(block: bigint) {
@@ -1579,6 +1619,7 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
   setupFn?: SetupFn<S>
   private cfg: IndexerConfig<S, C, Ch>
   private handlers = new Map<string, Handler<any, any, any>[]>()
+  private prefetchers = new Map<string, Prefetch<any, any, any>[]>()
   private _buildId?: string
   private phase: Phase = 'starting'
   private lastError?: string
@@ -1633,14 +1674,27 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
     return this.stopped
   }
 
-  on<const K extends EventKey<C>>(key: K, handler: Handler<S, EventArgs<AbiOf<C, K>, EventOf<K>>, EventOf<K>>) {
+  /**
+   * Register a handler. `opts.prefetch` lists the rows it will look up for an event; each chunk loads
+   * them for all its events in batched queries before running handlers. It only affects speed.
+   */
+  on<const K extends EventKey<C>>(key: K, handler: Handler<S, EventArgs<AbiOf<C, K>, EventOf<K>>, EventOf<K>>, opts?: { prefetch?: Prefetch<S, EventArgs<AbiOf<C, K>, EventOf<K>>, EventOf<K>> }) {
     if (this._buildId) throw new Error('register handlers before start()')
     const [contract, event] = (key as string).split(':')
     const c = this.contracts[contract!]
     if (!c) throw new Error(`unknown contract ${contract}`)
     if (!c.abi.some((i) => i.type === 'event' && i.name === event)) throw new Error(`event ${event} not in ${contract} abi`)
     this.handlers.set(key, [...(this.handlers.get(key) ?? []), handler as Handler<any, any, any>])
+    if (opts?.prefetch) this.prefetchers.set(key, [...(this.prefetchers.get(key) ?? []), opts.prefetch as Prefetch<any, any, any>])
     return this
+  }
+  get hasPrefetch() {
+    return this.prefetchers.size > 0
+  }
+  /** All prefetch functions for an event, as one. */
+  prefetchFor(key: string): ((event: IndexedEvent) => RowRef[]) | undefined {
+    const fns = this.prefetchers.get(key)
+    return fns && ((event) => fns.flatMap((f) => f(event)))
   }
   hasHandler(key: string) {
     return this.handlers.has(key)
