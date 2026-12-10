@@ -118,6 +118,7 @@ export class Store<S extends Schema = Schema> {
   readonly k: Kysely<Internal>
   readonly dialect: 'sqlite' | 'postgres'
   readonly id: string
+  private readonly buildHash: string
   /** Lease token: identifies this process as the holder of the instance's tables. */
   readonly owner = crypto.randomUUID()
   /** Set when another process has taken over this instance's tables; every write then fails. */
@@ -178,6 +179,7 @@ export class Store<S extends Schema = Schema> {
     this.pgSchema = opts.pgSchema ?? 'public'
     this.k = (dialect === 'postgres' ? base.withSchema(this.pgSchema) : base) as Kysely<Internal>
     this.id = id
+    this.buildHash = opts.buildHash
     this.leaseMs = opts.leaseMs ?? 30_000
     this.maxCacheRows = opts.maxCacheRows ?? 250_000
     this.keyFilterAfterMisses = opts.keyFilterAfterMisses ?? 1000
@@ -1089,6 +1091,67 @@ export class Store<S extends Schema = Schema> {
       await q.deleteFrom('_meta').where((eb) => eb.or([eb('key', 'like', `cursor:${id}:%`), eb('key', 'like', `cached_to:${id}:%`), eb('key', 'like', `sync:${id}:%`)])).execute()
       await q.deleteFrom('_builds').where('id', '=', id).execute()
     })
+  }
+  /**
+   * At startup: drop instances nothing will use again. Other instances of this build (`<hash>r1`…)
+   * that no process holds are no further along than this one, which was ranked best, so they go. Of
+   * other builds, keep the `keep` most recent, as go-live would. Never this instance, the live one,
+   * or one held: dropBuild re-checks under the lock, and here an instance must also have been
+   * silent for 10 minutes, so another process's longer leaseMs, clock skew or a missed heartbeat
+   * can't make a running instance look free. Best effort: a refused or failed drop is logged.
+   */
+  async pruneStale(keep: number): Promise<string[]> {
+    const now = Date.now()
+    const silent = Math.max(this.leaseMs, 10 * 60_000)
+    const free = (await this.builds()).filter((b) => b.id !== this.id && b.id !== this._liveBuild && now - b.heartbeatAt > silent)
+    const dropped: string[] = []
+    for (const b of [...free.filter((b) => b.hash === this.buildHash), ...free.filter((b) => b.hash !== this.buildHash).slice(keep)]) {
+      try {
+        await this.dropBuild(b.id)
+        dropped.push(b.id)
+      } catch (e) {
+        this.log(`not dropping stale instance ${b.id}: ${(e as Error).message}`)
+      }
+    }
+    return dropped
+  }
+  /**
+   * Load whole tables into the row cache, so backfill lookups don't query the database. Run once at
+   * startup, before any write: nothing can write to this instance while it loads, so a table loaded
+   * whole is complete (a miss means "no such row", until rows are trimmed; its key filter, built
+   * from the same rows, covers lookups after that). Skips a table that wouldn't fit under maxCacheRows.
+   */
+  async preload(tables: string[]) {
+    for (const table of tables) {
+      const cols = this.pkCols[table]
+      if (!cols) throw new Error(`preload: unknown table ${table}`)
+      if (this.complete.has(table)) continue
+      const t0 = Date.now()
+      const n = Number((await sql<{ n: string | number }>`SELECT count(*) AS n FROM ${this.tableRef(table)}`.execute(this.base)).rows[0]!.n)
+      if (this.cacheRows + n > this.maxCacheRows) {
+        this.log(`not preloading ${table}: ${n} rows won't fit in the row cache (maxCacheRows ${this.maxCacheRows})`)
+        continue
+      }
+      const f = new KeyFilter()
+      const colList = sql.join(cols.map((c) => sql.ref(c)))
+      let last: unknown[] | undefined
+      for (;;) {
+        const after = last ? sql`WHERE (${colList}) > (${sql.join(last.map((v) => sql`${v}`))})` : sql``
+        const rows = (await sql<AnyRow>`SELECT * FROM ${this.tableRef(table)} ${after} ORDER BY ${colList} LIMIT ${KEY_SCAN_PAGE}`.execute(this.base)).rows
+        for (const r of rows) {
+          const row = this.decode(table, r) as AnyRow
+          const { key } = this.keyOf(table, row)
+          this.setCached(table, key, row)
+          f.add(key)
+        }
+        if (rows.length < KEY_SCAN_PAGE) break
+        const end = rows[rows.length - 1]!
+        last = cols.map((c) => end[c])
+      }
+      this.complete.add(table)
+      if (this.filterable(table)) this.keyFilters.set(table, f)
+      this.log(`preloaded ${n} rows of ${table} in ${((Date.now() - t0) / 1000).toFixed(1)}s`)
+    }
   }
   /** Keep the live instance, this one, any held by a running process, and the `keep` most recent others. */
   async pruneBuilds(keep: number): Promise<string[]> {

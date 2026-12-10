@@ -138,6 +138,47 @@ test('a full row cache drops its least recently used rows, not all of them', asy
   await s.close()
 })
 
+test('preloaded tables answer lookups from memory', async () => {
+  const d = db()
+  let s = await open(d)
+  await unit(s, async () => {
+    for (let i = 0; i < 30; i++) await s.insert('acct', { id: hex(i), v: BigInt(i) })
+  })
+  await s.close()
+  s = await Store.open(d.database, schema, { buildHash: 'b1', pgSchema: d.pgSchema, maxCacheRows: 100, keyFilterAfterMisses: 0, log: () => {} })
+  await s.preload(['acct'])
+  const reads = s.stats.dbReads
+  expect((await s.find('acct', { id: hex(7) }))?.v).toBe(7n)
+  expect(await s.find('acct', { id: hex(99) })).toBeUndefined()
+  await unit(s, () => s.upsert('acct', { id: hex(7), v: 0n }, (r) => ({ v: r.v + 1n })))
+  expect((await s.find('acct', { id: hex(7) }))?.v).toBe(8n)
+  expect(s.stats.dbReads).toBe(reads)
+  await s.close()
+})
+
+test('stale instances are dropped at startup; live, held and recent ones are kept', async () => {
+  const d = db()
+  const o = (buildHash: string) => Store.open(d.database, schema, { buildHash, pgSchema: d.pgSchema, leaseMs: 1500, log: () => {} })
+  const old1 = await o('old1')
+  await old1.close()
+  const live = await o('live')
+  expect(await live.publish()).toBe(true)
+  await live.close()
+  const old2 = await o('old2')
+  await old2.close()
+  const a = await o('cur')
+  // A duplicate of this build, as older versions made for overlapping deploys.
+  await a.k.insertInto('_builds').values({ id: 'curr1', hash: 'cur', owner: 'x', created_at: 0, started_at: 0, heartbeat_at: 0, tables: '[]' }).execute()
+  // A duplicate whose heartbeat is recent (another process may hold it): kept.
+  await a.k.insertInto('_builds').values({ id: 'curr2', hash: 'cur', owner: 'y', created_at: 0, started_at: 0, heartbeat_at: Date.now() - 60_000, tables: '[]' }).execute()
+  const held = await o('held') // a running process of another build
+  const dropped = await a.pruneStale(1)
+  expect(dropped.sort()).toEqual(['curr1', 'old1'])
+  expect((await a.builds()).map((x) => x.id).sort()).toEqual(['cur', 'curr2', 'held', 'live', 'old2'].sort())
+  await held.close()
+  await a.close()
+})
+
 test('text keys with lone surrogates match the stored (U+FFFD) value', async () => {
   const d = db()
   let s = await open(d)
