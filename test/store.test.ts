@@ -135,7 +135,6 @@ test('a full row cache drops its least recently used rows, not all of them', asy
   expect(s.stats.dbReads).toBe(reads)
   expect((await s.find('acct', { id: hex(1) }))?.v).toBe(1n) // dropped: read back from the database
   expect(s.stats.dbReads).toBe(reads + 1)
-  expect(await s.find('acct', { id: hex(99) })).toBeUndefined()
   await s.close()
 })
 

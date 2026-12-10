@@ -124,7 +124,7 @@ export class Store<S extends Schema = Schema> {
   leaseLost = false
   /** True when this process took the instance over from a running process with the same build. */
   tookOver = false
-  /** Row lookups that went to the database (row cache and key filter missed), the time they took, and cache clears. */
+  /** Row lookups that went to the database (row cache and key filter missed), the time they took, and row cache evictions (full clears or trims). */
   readonly stats = { dbReads: 0, dbReadMs: 0, evictions: 0, rowWriteMs: 0, logWriteMs: 0 }
   /** Block currently being processed; undo entries are recorded when it is above the unit's finalized block. */
   currentBlock = 0n

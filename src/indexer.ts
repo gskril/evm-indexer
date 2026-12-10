@@ -1180,7 +1180,7 @@ class ChainSync {
         const st = this.store.stats
         const s = (ms: number) => (ms / 1000).toFixed(1)
         const clears = st.evictions - evict0
-        const time = `rpc ${s(waitMs)}s · apply ${s(applyMs - this.metrics.commitMs + commit0)}s (${st.dbReads - reads0} reads, ${s(st.dbReadMs - readMs0)}s) · commit ${s(this.metrics.commitMs - commit0)}s (rows ${s(st.rowWriteMs - rows0)}s, log cache ${s(st.logWriteMs - logw0)}s)${clears ? ` · cache clears ${clears}` : ''}`
+        const time = `rpc ${s(waitMs)}s · apply ${s(applyMs - this.metrics.commitMs + commit0)}s (${st.dbReads - reads0} reads, ${s(st.dbReadMs - readMs0)}s) · commit ${s(this.metrics.commitMs - commit0)}s (rows ${s(st.rowWriteMs - rows0)}s, log cache ${s(st.logWriteMs - logw0)}s)${clears ? ` · cache trims ${clears}` : ''}`
         this.log(`backfill ${pct(chunk.to)} block ${chunk.to} (${to - chunk.to} left) range~${this.rangeEstimate} logs=${logs} (${Math.round(logs / Math.max(secs, 1))}/s) rpc=${this.totalRequests()} ${secs.toFixed(1)}s · ${time}`)
         waitMs = applyMs = 0
         commit0 = this.metrics.commitMs
