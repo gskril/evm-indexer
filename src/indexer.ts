@@ -1069,12 +1069,20 @@ class ChainSync {
   }
   /** Batch-load the rows that handlers with a `prefetch` will read in this chunk. */
   private async prefetch(logs: RawLog[]) {
+    if (!this.ix.hasPrefetch) return
     const refs = new Map<string, Record<string, unknown>[]>()
     for (const l of logs) {
       for (const { src, abiEvent } of this.matches(l)) {
-        const fn = this.ix.prefetchFor(`${src.contract}:${abiEvent.name}`)
+        const k = `${src.contract}:${abiEvent.name}`
+        const fn = this.ix.prefetchFor(k)
         if (!fn) continue
-        for (const [table, key] of fn(this.toEvent(l, src.contract, abiEvent))) {
+        let rows: RowRef[]
+        try {
+          rows = fn(this.toEvent(l, src.contract, abiEvent))
+        } catch (e) {
+          throw new Error(`prefetch for ${k} failed: ${(e as Error).message}`)
+        }
+        for (const [table, key] of rows) {
           let list = refs.get(table)
           if (!list) refs.set(table, (list = []))
           list.push(key as Record<string, unknown>)
@@ -1679,6 +1687,9 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
     this.handlers.set(key, [...(this.handlers.get(key) ?? []), handler as Handler<any, any, any>])
     if (opts?.prefetch) this.prefetchers.set(key, [...(this.prefetchers.get(key) ?? []), opts.prefetch as Prefetch<any, any, any>])
     return this
+  }
+  get hasPrefetch() {
+    return this.prefetchers.size > 0
   }
   /** All prefetch functions for an event, as one. */
   prefetchFor(key: string): ((event: IndexedEvent) => RowRef[]) | undefined {

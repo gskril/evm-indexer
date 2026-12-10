@@ -730,14 +730,14 @@ export class Store<S extends Schema = Schema> {
       const rows = (await sql<AnyRow>`SELECT * FROM ${this.tableRef(table)} WHERE (${sql.join(cols.map((c) => sql.ref(c)))}) IN (${sql.join(batch.map((k) => tuple(want.get(k)!)))})`.execute(this.base)).rows
       this.stats.dbReads++
       this.stats.dbReadMs += performance.now() - t0
-      // A truncate or revert ran meanwhile: leave the rest to the handlers' own lookups.
+      // Defensive (callers hold the indexer lock): a truncate or revert meanwhile would make this stale.
       if ((this.keyFilterGen.get(table) ?? 0) !== gen) return
       const found = new Map<string, AnyRow>()
       for (const r of rows) {
         const row = this.decode(table, r) as AnyRow
         found.set(this.keyOf(table, row).key, row)
       }
-      // A handler may have written a key while this query ran: never overwrite what's cached.
+      // Never overwrite what's already cached.
       for (const k of batch) if (this.cached(table, k) === undefined) this.setCached(table, k, found.get(k) ?? null)
     }
   }
