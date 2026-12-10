@@ -169,10 +169,12 @@ test('stale instances are dropped at startup; live, held and recent ones are kep
   const a = await o('cur')
   // A duplicate of this build, as older versions made for overlapping deploys.
   await a.k.insertInto('_builds').values({ id: 'curr1', hash: 'cur', owner: 'x', created_at: 0, started_at: 0, heartbeat_at: 0, tables: '[]' }).execute()
+  // A duplicate whose heartbeat is recent (another process may hold it): kept.
+  await a.k.insertInto('_builds').values({ id: 'curr2', hash: 'cur', owner: 'y', created_at: 0, started_at: 0, heartbeat_at: Date.now() - 60_000, tables: '[]' }).execute()
   const held = await o('held') // a running process of another build
   const dropped = await a.pruneStale(1)
   expect(dropped.sort()).toEqual(['curr1', 'old1'])
-  expect((await a.builds()).map((x) => x.id).sort()).toEqual(['cur', 'held', 'live', 'old2'].sort())
+  expect((await a.builds()).map((x) => x.id).sort()).toEqual(['cur', 'curr2', 'held', 'live', 'old2'].sort())
   await held.close()
   await a.close()
 })
