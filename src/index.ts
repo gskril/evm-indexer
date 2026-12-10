@@ -8,6 +8,8 @@ export {
   type SetupFn,
   type SetupContext,
   type Handler,
+  type Prefetch,
+  type RowRef,
   type HandlerContext,
   type IndexedEvent,
   type EventArgs,

@@ -699,6 +699,48 @@ export class Store<S extends Schema = Schema> {
     if (!t.has(key)) this.cacheRows++
     t.set(key, row)
   }
+  /**
+   * Load rows that handlers are about to look up, in a few batched queries instead of one query per
+   * row. Keys already cached, or ruled out by the key filter, cost nothing. A key not found is cached
+   * as absent. Only a performance hint: handlers' own lookups stay correct without it.
+   */
+  async prefetch(table: string, pks: AnyRow[]) {
+    const cols = this.pkCols[table]
+    if (!cols) throw new Error(`unknown table ${table}`)
+    const filter = this.keyFilters.get(table)
+    const want = new Map<string, AnyRow>()
+    for (const raw of pks) {
+      const { key, pk } = this.keyOf(table, raw)
+      if (want.has(key) || this.cached(table, key) !== undefined) continue
+      if (filter && !filter.has(key)) {
+        this.setCached(table, key, null)
+        continue
+      }
+      want.set(key, pk)
+    }
+    const keys = [...want.keys()]
+    for (let i = 0; i < keys.length; i += PREFETCH_BATCH) {
+      const batch = keys.slice(i, i + PREFETCH_BATCH)
+      const tuple = (pk: AnyRow) => {
+        const enc = this.enc(table, pk)
+        return sql`(${sql.join(cols.map((c) => sql`${enc[c]}`))})`
+      }
+      const gen = this.keyFilterGen.get(table) ?? 0
+      const t0 = performance.now()
+      const rows = (await sql<AnyRow>`SELECT * FROM ${this.tableRef(table)} WHERE (${sql.join(cols.map((c) => sql.ref(c)))}) IN (${sql.join(batch.map((k) => tuple(want.get(k)!)))})`.execute(this.base)).rows
+      this.stats.dbReads++
+      this.stats.dbReadMs += performance.now() - t0
+      // A truncate or revert ran meanwhile: leave the rest to the handlers' own lookups.
+      if ((this.keyFilterGen.get(table) ?? 0) !== gen) return
+      const found = new Map<string, AnyRow>()
+      for (const r of rows) {
+        const row = this.decode(table, r) as AnyRow
+        found.set(this.keyOf(table, row).key, row)
+      }
+      // A handler may have written a key while this query ran: never overwrite what's cached.
+      for (const k of batch) if (this.cached(table, k) === undefined) this.setCached(table, k, found.get(k) ?? null)
+    }
+  }
   private async load(table: string, key: string, pk: AnyRow): Promise<AnyRow | null> {
     const hit = this.cached(table, key)
     if (hit !== undefined) return hit
@@ -1210,6 +1252,7 @@ const hasNul = (v: unknown): boolean =>
 
 /** Primary keys read per query when building a key filter. */
 const KEY_SCAN_PAGE = 20_000
+const PREFETCH_BATCH = 1000
 
 async function createShared(q: Transaction<Internal>, pg: boolean) {
   const s = q.schema

@@ -376,6 +376,26 @@ test('tiny row cache: resuming onto existing tables builds the key filter and st
   expect(await viewState(second)).toEqual(truth(c))
 }, 30_000) // 3.5–8s alone against Postgres; the 5s default timed out under a full run
 
+test('prefetch loads the rows handlers will read in batches, with the same result', async () => {
+  const c = chain(120, manyKeys)
+  c.finalizedLag = 0
+  const db = sharedDb()
+  const first = indexer(c, { ...db, stopAtBlock: 50, initialBlockRange: 7, maxCacheRows: 5 })
+  await first.start()
+  await first.close()
+  const second = indexer(c, { ...db, stopAtBlock: 120, initialBlockRange: 7, maxCacheRows: 5, keyFilterAfterMisses: 0 })
+  // Re-register with a prefetch (same handler source, so the same build).
+  ;(second as any).handlers.clear()
+  second.on('Counter:Inc', async ({ event, db }) => {
+    await db.insert('incs', { id: event.id, who: event.args.who, amount: event.args.amount, block: event.block.number })
+    await db.upsert('totals', { who: event.args.who, total: event.args.amount }, (r) => ({ total: r.total + event.args.amount }))
+  }, { prefetch: (event) => [['totals', { who: event.args.who }]] })
+  await second.start()
+  expect(await viewState(second)).toEqual(truth(c))
+  // At most one query per chunk (24 one-row lookups without the prefetch).
+  expect(second.store.stats.dbReads).toBeLessThanOrEqual(10)
+}, 30_000)
+
 test('tiny row cache: reorgs that revert new and updated rows stay exact', async () => {
   const c = chain(60, manyKeys)
   c.finalizedLag = 20
