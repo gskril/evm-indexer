@@ -625,6 +625,7 @@ class ChainSync {
   private fatal(e: Error) {
     // A shutdown cuts outages short; that's not a failure.
     if (this.phase === 'failed' || this.stopped) return
+    if (e instanceof LeaseLostError) return void this.ix.fail(e)
     this.lastError = e.message
     this.phase = 'failed'
     this.log(`fatal: ${e.message}`)
@@ -1614,6 +1615,7 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
       await this.run()
     } catch (e) {
       await this.fail(e as Error)
+      if (e instanceof LeaseLostError) return
       throw e
     }
   }
@@ -1626,6 +1628,7 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
    */
   async fail(e: Error) {
     if (this.failing) return this.failing
+    if (e instanceof LeaseLostError) return this.yieldLease(e)
     this.phase = 'failed'
     this.lastError = e.message
     this.stopped = true
@@ -1644,12 +1647,30 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
     return this.failing
   }
 
+  /**
+   * A newer process with the same build took over this instance's tables (an overlapping deploy).
+   * Stop without failing: `done` and start() resolve, so the process can exit 0 and a restart-on-failure
+   * policy doesn't bring it back to take the tables back.
+   */
+  private yieldLease(e: Error) {
+    this.log(`${e.message}; stopping and leaving the tables to it`)
+    this.phase = 'stopped'
+    this.stopped = true
+    for (const c of Object.values(this.chains)) {
+      c.watcher?.stop()
+      c.stopStatusLog()
+    }
+    // release() only stops the heartbeat here: the lease row belongs to the other process now.
+    this.failing = (this._store?.release() ?? Promise.resolve()).catch(() => {}).then(() => this.settle.resolve())
+    return this.failing
+  }
+
   private async run() {
     this._buildId ??= this.fingerprint().slice(2, 12)
-    this._store ??= await Store.open(this.cfg.database, this.cfg.schema, { buildHash: this._buildId, pgSchema: this.cfg.databaseSchema, leaseMs: this.cfg.leaseMs, maxCacheRows: this.cfg.maxCacheRows, keyFilterAfterMisses: this.cfg.keyFilterAfterMisses, pool: this.cfg.pool, log: this.log })
+    this._store ??= await Store.open(this.cfg.database, this.cfg.schema, { buildHash: this._buildId, pgSchema: this.cfg.databaseSchema, leaseMs: this.cfg.leaseMs, maxCacheRows: this.cfg.maxCacheRows, keyFilterAfterMisses: this.cfg.keyFilterAfterMisses, pool: this.cfg.pool, log: this.log, onLeaseLost: () => void this.fail(new LeaseLostError(`instance ${this._store?.id} was taken over by another process`)) })
     this.log(`database: ${describeDatabase(this.cfg.database, this.cfg.databaseSchema)}`)
     const prevLive = this.store.liveBuild
-    const inst = this.store.id !== this.buildId ? ` as instance ${this.store.id} (another process holds ${this.buildId})` : ''
+    const inst = this.store.tookOver ? ` (took over instance ${this.store.id} from an older process with this build)` : this.store.id !== this.buildId ? ` as instance ${this.store.id}` : ''
     this.log(`build ${this.buildId}${inst}${prevLive && prevLive !== this.store.id ? `; live instance ${prevLive} keeps serving until this one catches up` : ''}`)
     const chains = Object.values(this.chains).filter((c) => c.hasContracts)
     if (chains.length === 0) throw new Error('no contracts configured')

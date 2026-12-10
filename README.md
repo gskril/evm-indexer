@@ -60,7 +60,8 @@ process.on('SIGTERM', () => void indexer.close().then(() => process.exit(0)))
 // Exit non-zero on a fatal error (bad RPC config at boot, every RPC down for `rpcOutageMs`, a reorg deeper
 // than finality) so the platform restarts the process. `done` also covers errors after start() resolves.
 const die = (e: Error) => { console.error(`indexer failed: ${e.message}`); process.exit(1) }
-indexer.done.catch(die)
+// `done` resolves after close(), or when a newer process with the same build took over the tables.
+indexer.done.then(() => process.exit(0), die)
 await indexer.start().catch(die)
 ```
 
@@ -257,7 +258,7 @@ Every build has an id: a hash of the schema, chains, contract config, handler an
 - **Rollback is fast.** The previous build's tables are kept (`keepBuilds`, default 1), so rolling back resumes from its cursors instead of rebuilding.
 - **The same build in two processes can't collide.**
   - A process holds a lease on its tables: a heartbeat in `_builds`, with `leaseMs` defaulting to 30s.
-  - A redeploy can have the same build id, for example when only an env var changed. If the old process is still running, the new one takes a fresh table set (`<buildId>r1`) and replays from the cache.
+  - A redeploy can have the same build id, for example when only an env var changed. If the old process is still running, the new one takes over its tables and continues from its cursor. The old one's next write fails the lease check, so it stops: `start()` and `indexer.done` resolve rather than reject, and the process can exit 0. Exiting 0 keeps a restart-on-failure policy from bringing it back to take the tables back.
   - `indexer.close()` on SIGTERM releases the lease, so the next start resumes those tables directly.
   - A failure releases the lease too, before `start()` or `indexer.done` rejects, so a process that exits on the error restarts into the same tables. Only a hard kill (OOM, SIGKILL) leaves the lease held until `leaseMs` passes.
 - **Newest process wins the views.** A process only takes the views if no more recently started process is live, so an old process that is still running can't take them back.
