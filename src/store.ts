@@ -302,42 +302,68 @@ export class Store<S extends Schema = Schema> {
     this.indexesBuilt = false
   }
 
-  /** Build the schema's secondary indexes if missing (true if it built them). Called before this instance goes live. */
-  async ensureIndexes() {
+  /**
+   * Build the schema's secondary indexes if missing (true if it built them). Called before this
+   * instance goes live. On Postgres they are built CONCURRENTLY, one at a time: writes to the tables
+   * (following the head meanwhile) aren't blocked. A build that failed leaves an invalid index,
+   * which is dropped and rebuilt.
+   */
+  async ensureIndexes(log?: (msg: string) => void) {
     if (this.indexesBuilt) return false
-    await this.k.transaction().execute(async (raw) => {
-      await this.createIndexes(raw as unknown as Transaction<any>)
-    })
+    if (this.dialect !== 'postgres') {
+      await this.k.transaction().execute(async (raw) => {
+        await this.createIndexes(raw as unknown as Transaction<any>)
+      })
+    } else {
+      for (const ix of this.indexSpecs()) {
+        const state = (await sql<{ valid: boolean }>`SELECT i.indisvalid AS valid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace WHERE ns.nspname = ${this.pgSchema} AND c.relname = ${ix.name}`.execute(this.base)).rows[0]
+        if (state?.valid) continue
+        if (state) await sql`DROP INDEX CONCURRENTLY IF EXISTS ${sql.id(this.pgSchema, ix.name)}`.execute(this.base)
+        const t0 = Date.now()
+        await sql`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${sql.id(ix.name)} ON ${sql.id(this.pgSchema, ix.table)} ${ix.hash ? sql`USING hash ` : sql``}(${sql.join(ix.cols.map((c) => sql.ref(c)))})`.execute(this.base)
+        log?.(`built index ${ix.name} in ${((Date.now() - t0) / 1000).toFixed(1)}s`)
+      }
+    }
     this.indexesBuilt = true
     return true
   }
 
-  private async createIndexes(raw: Transaction<any>) {
+  /**
+   * The schema's secondary indexes. A Postgres btree entry can't exceed ~2.7 KB, so one long
+   * text/hex/json value (a spam token name, calldata) would fail the write and stop the indexer.
+   * Columns of those kinds get a hash index instead: no size limit, and it serves `=` / `in` lookups
+   * (not ranges or ORDER BY). Hash indexes are single-column, so a mixed index becomes a btree over
+   * its bounded columns plus one hash index per unbounded column. Both are named by their columns,
+   * so indexes that overlap share them. The planner combines them with a bitmap AND.
+   */
+  private indexSpecs() {
     const pg = this.dialect === 'postgres'
-    const ddl = pg ? raw.schema.withSchema(this.pgSchema) : raw.schema
+    const out: { name: string; table: string; cols: string[]; hash: boolean; replaces?: string }[] = []
     for (const [name, def] of Object.entries(this.schema)) {
-      const nameOf = (s: string) => (s.length > 60 ? `${this.phys(name).slice(0, 40)}_${hashStr(s)}` : s)
+      const table = this.phys(name)
+      const nameOf = (s: string) => (s.length > 60 ? `${table.slice(0, 40)}_${hashStr(s)}` : s)
       for (const idx of def.indexes as string[][]) {
-        const base = `${this.phys(name)}_${idx.join('_')}`
+        const base = nameOf(`${table}_${idx.join('_')}`)
         const unbounded = pg ? idx.filter((c) => UNBOUNDED.has(def.columns[c]!.kind as ColumnKind)) : []
         if (unbounded.length === 0) {
-          await ddl.createIndex(nameOf(base)).ifNotExists().on(this.phys(name)).columns(idx).execute()
+          out.push({ name: base, table, cols: idx, hash: false })
           continue
         }
-        // A Postgres btree entry can't exceed ~2.7 KB, so one long text/hex/json value (a spam token
-        // name, calldata) would fail the write and stop the indexer. Columns of those kinds get a hash
-        // index instead: no size limit, and it serves `=` / `in` lookups (not ranges or ORDER BY).
-        // Hash indexes are single-column, so a mixed index becomes a btree over its bounded columns
-        // plus one hash index per unbounded column. Both are named by their columns, so indexes that
-        // overlap share them. The planner combines them with a bitmap AND.
-        // Tables created by older versions have a btree under the plain name: replace it.
-        await sql`DROP INDEX IF EXISTS ${sql.id(this.pgSchema, nameOf(base))}`.execute(raw)
         const bounded = idx.filter((c) => !unbounded.includes(c))
-        if (bounded.length) await ddl.createIndex(nameOf(`${this.phys(name)}_${bounded.join('_')}`)).ifNotExists().on(this.phys(name)).columns(bounded).execute()
-        for (const c of unbounded) {
-          await ddl.createIndex(nameOf(`${this.phys(name)}_${c}_hash`)).ifNotExists().on(this.phys(name)).using('hash').column(c).execute()
-        }
+        if (bounded.length) out.push({ name: nameOf(`${table}_${bounded.join('_')}`), table, cols: bounded, hash: false, replaces: base })
+        for (const c of unbounded) out.push({ name: nameOf(`${table}_${c}_hash`), table, cols: [c], hash: true, replaces: base })
       }
+    }
+    // Overlapping indexes share a name: build each once.
+    return out.filter((ix, i) => out.findIndex((o) => o.name === ix.name) === i)
+  }
+
+  private async createIndexes(raw: Transaction<any>) {
+    const pg = this.dialect === 'postgres'
+    for (const ix of this.indexSpecs()) {
+      // Tables created by older versions have a btree under the plain name: replace it.
+      if (ix.replaces) await sql`DROP INDEX IF EXISTS ${pg ? sql.id(this.pgSchema, ix.replaces) : sql.id(ix.replaces)}`.execute(raw)
+      await sql`CREATE INDEX IF NOT EXISTS ${sql.id(ix.name)} ON ${pg ? sql.id(this.pgSchema, ix.table) : sql.id(ix.table)} ${ix.hash ? sql`USING hash ` : sql``}(${sql.join(ix.cols.map((c) => sql.ref(c)))})`.execute(raw)
     }
   }
 
