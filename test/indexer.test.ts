@@ -618,6 +618,21 @@ test('same build started while the old process still runs: the new process takes
   expect(await viewState(ix2)).toEqual(truth(c))
 })
 
+test('a same-build process with broken RPCs fails before taking over the running one', async () => {
+  const c = chain(20, every3)
+  c.finalizedLag = 5
+  const db = sharedDb()
+  const ix1 = indexer(c, db)
+  await ix1.start()
+  await until(() => ix1.status().ready)
+  const ix2 = indexer(c, { ...db, rpc: 'http://127.0.0.1:1' }) // e.g. a redeploy with a bad RPC_URL
+  expect(ix2.buildId).toBe(ix1.buildId)
+  await expect(ix2.start()).rejects.toThrow()
+  c.mine([{ who: A, amount: 1n }])
+  await until(() => at(ix1) === BigInt(c.head()))
+  expect(ix1.status()).toMatchObject({ phase: 'live', ready: true })
+})
+
 test('a reorg seen by one process only reverts its own tables; the shared cache holds finalized logs only', async () => {
   const c = chain(60, every3)
   c.finalizedLag = 20
