@@ -139,7 +139,7 @@ export type IndexerConfig<S extends Schema = Schema, C = Record<string, Contract
   leaseMs?: number
   /** Postgres pool settings. Default: 10 connections, closed after 300 s idle, replaced every 3600 s. */
   pool?: PgPoolOptions
-  /** Row cache size before eviction. Default 250k rows. */
+  /** Row cache size before the least recently used rows are dropped. Default 250k rows. */
   maxCacheRows?: number
   /** Row-cache misses on a table without a key filter before one is built by a full key scan (tables empty at startup get one right away). Default 1000. */
   keyFilterAfterMisses?: number
@@ -1180,7 +1180,7 @@ class ChainSync {
         const st = this.store.stats
         const s = (ms: number) => (ms / 1000).toFixed(1)
         const clears = st.evictions - evict0
-        const time = `rpc ${s(waitMs)}s · apply ${s(applyMs - this.metrics.commitMs + commit0)}s (${st.dbReads - reads0} reads, ${s(st.dbReadMs - readMs0)}s) · commit ${s(this.metrics.commitMs - commit0)}s (rows ${s(st.rowWriteMs - rows0)}s, log cache ${s(st.logWriteMs - logw0)}s)${clears ? ` · cache clears ${clears}` : ''}`
+        const time = `rpc ${s(waitMs)}s · apply ${s(applyMs - this.metrics.commitMs + commit0)}s (${st.dbReads - reads0} reads, ${s(st.dbReadMs - readMs0)}s) · commit ${s(this.metrics.commitMs - commit0)}s (rows ${s(st.rowWriteMs - rows0)}s, log cache ${s(st.logWriteMs - logw0)}s)${clears ? ` · cache trims ${clears}` : ''}`
         this.log(`backfill ${pct(chunk.to)} block ${chunk.to} (${to - chunk.to} left) range~${this.rangeEstimate} logs=${logs} (${Math.round(logs / Math.max(secs, 1))}/s) rpc=${this.totalRequests()} ${secs.toFixed(1)}s · ${time}`)
         waitMs = applyMs = 0
         commit0 = this.metrics.commitMs
