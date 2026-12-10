@@ -24,14 +24,25 @@ export class Column<K extends ColumnKind = ColumnKind, T = unknown, N extends bo
     readonly kind: K,
     readonly isNotNull: N,
     readonly isPrimaryKey: P,
+    readonly isShort = false,
   ) {}
   /** Column may not be NULL: required on insert, never null when read. */
   notNull(): Column<K, T, true, P> {
-    return new Column(this.kind, true, this.isPrimaryKey)
+    return new Column(this.kind, true, this.isPrimaryKey, this.isShort)
   }
   /** Primary key (implies notNull). For composite keys use `table(cols, { primaryKey: [...] })`. */
   primaryKey(): Column<K, T, true, true> {
-    return new Column(this.kind, true, true)
+    return new Column(this.kind, true, true, this.isShort)
+  }
+  /**
+   * Values always stay well under 1 KB (addresses, hashes, symbols), so on Postgres `indexes` on this
+   * text or hex column are btrees, not hash indexes. A hash index is much slower to build and update
+   * when many rows share a value (an owner, a parent node). A value over about 2.7 KB fails the write.
+   * Only the index type changes, not the data, so adding it doesn't change the build id.
+   */
+  short(): Column<K, T, N, P> {
+    if (this.kind !== 'text' && this.kind !== 'hex') throw new Error(`short() is for text and hex columns, not ${this.kind}`)
+    return new Column(this.kind, this.isNotNull, this.isPrimaryKey, true)
   }
 }
 
@@ -82,7 +93,7 @@ export function table<C extends Columns, const P extends readonly (keyof C & str
   // jsonb normalizes values (key order, whitespace), so a JSON key wouldn't round-trip for lookups.
   for (const c of pk) if (columns[c]!.kind === 'json') throw new Error(`primary key column ${c} can't be json; use text, hex, int, bigint or bool`)
   const cols = { ...columns } as Columns
-  for (const c of pk) cols[c] = new Column(cols[c]!.kind, true, true)
+  for (const c of pk) cols[c] = new Column(cols[c]!.kind, true, true, cols[c]!.isShort)
   return new Table(cols as C, pk as any, opts.indexes ?? [])
 }
 

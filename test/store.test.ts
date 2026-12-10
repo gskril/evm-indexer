@@ -295,12 +295,42 @@ test.skipIf(!PG)('a live instance replaces an older plain btree even when its ha
   await s.close()
   const pg = new SQL(PG!)
   await pg.unsafe(`CREATE INDEX "${phys}_name" ON "${d.pgSchema}"."${phys}" ("name")`) // as an older version made it
-  s = await Store.open(d.database, sch, opts) // live: indexes are checked at open
+  s = await Store.open(d.database, sch, opts) // live: indexes are reconciled after open
+  await s.reconciled
   await s.close()
   const names = (await pg.unsafe(`SELECT indexname FROM pg_indexes WHERE schemaname = '${d.pgSchema}' AND tablename = '${phys}'`)).map((r: any) => r.indexname)
   await pg.close()
   expect(names).not.toContain(`${phys}_name`)
   expect(names).toContain(`${phys}_name_hash`)
+})
+
+test.skipIf(!PG)('a short column gets a btree, replacing its hash index on a live instance', async () => {
+  const d = db()
+  const opts = { buildHash: 'b1', pgSchema: d.pgSchema, log: () => {} }
+  const defs = async (s: Store<any>) => {
+    const pg = new SQL(PG!)
+    const rows = await pg.unsafe(`SELECT indexname AS n, indexdef AS d FROM pg_indexes WHERE schemaname = '${d.pgSchema}' AND tablename = '${s.phys('name')}' AND indexname NOT LIKE '%_pk'`)
+    await pg.close()
+    return rows.map((r: any) => `${r.n} ${r.d.includes('USING hash') ? 'hash' : 'btree'}`).sort()
+  }
+  const before = { name: table({ id: t.hex().primaryKey(), owner: t.hex(), label: t.text() }, { indexes: [['owner'], ['label']] }) }
+  let s: Store<any> = await Store.open(d.database, before, opts)
+  await s.ensureIndexes()
+  expect(await s.publish()).toBe(true)
+  const phys = s.phys('name')
+  expect(await defs(s)).toEqual([`${phys}_label_hash hash`, `${phys}_owner_hash hash`])
+  await s.close()
+  const after = { name: table({ id: t.hex().primaryKey(), owner: t.hex().short(), label: t.text() }, { indexes: [['owner'], ['label']] }) }
+  s = await Store.open(d.database, after, opts) // the live instance reconciles its indexes after open
+  await s.reconciled
+  expect(await defs(s)).toEqual([`${phys}_label_hash hash`, `${phys}_owner btree`])
+  await s.close()
+})
+
+test('short() is only for text and hex columns', () => {
+  expect(t.hex().short().notNull().isShort).toBe(true)
+  expect(table({ id: t.hex().short().primaryKey() }).columns.id.isShort).toBe(true)
+  expect(() => t.int().short()).toThrow('short() is for text and hex columns')
 })
 
 test('indexed text, hex and json columns accept values too big for a Postgres btree', async () => {

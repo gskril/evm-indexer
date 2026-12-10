@@ -139,6 +139,8 @@ export class Store<S extends Schema = Schema> {
   private building?: string
   /** Whether this instance's secondary indexes exist (see dropSecondaryIndexes). */
   private indexesBuilt = false
+  /** Resolves once a live instance (Postgres) has reconciled its indexes with the schema after open. */
+  reconciled: Promise<void> = Promise.resolve()
   private startedAt = Date.now()
   private heartbeat?: ReturnType<typeof setInterval>
   private pkCols: Record<string, string[]> = {}
@@ -251,9 +253,10 @@ export class Store<S extends Schema = Schema> {
           .execute()
         await store.createTables(raw)
         const live = (await q.selectFrom('_meta').select('value').where('key', '=', 'live_build').executeTakeFirst())?.value
-        // A live instance keeps (or gets) its indexes; any other drops them until it goes live.
-        if (live === id) await store.createIndexes(raw)
-        else await store.dropSecondaryIndexes(raw)
+        // A live instance keeps (or gets) its indexes; any other drops them until it goes live. On
+        // Postgres a live instance reconciles them after open, concurrently, so readers never wait.
+        if (live !== id) await store.dropSecondaryIndexes(raw)
+        else if (!pg) await store.createIndexes(raw)
         store.indexesBuilt = live === id
         for (const t of Object.keys(schema)) {
           const any = await sql`SELECT 1 FROM ${store.tableRef(t)} LIMIT 1`.execute(raw)
@@ -273,6 +276,11 @@ export class Store<S extends Schema = Schema> {
     }
     store.heartbeat = setInterval(() => void store.beat(), Math.max(500, Math.floor(leaseMs / 3)))
     store.heartbeat.unref?.()
+    if (pg && store.indexesBuilt) {
+      store.reconciled = store.buildIndexesConcurrently(store.log).catch((e) => {
+        if (!store.closed) store.log(`reconciling indexes failed (the existing ones keep serving): ${(e as Error).message}`)
+      })
+    }
     return store
   }
 
@@ -289,6 +297,13 @@ export class Store<S extends Schema = Schema> {
     }
   }
 
+  private async secondaryIndexes(raw: Transaction<any>, phys: string) {
+    const rows = this.dialect === 'postgres'
+      ? (await sql<{ n: string }>`SELECT c.relname AS n FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_class t ON t.oid = i.indrelid JOIN pg_namespace ns ON ns.oid = t.relnamespace WHERE ns.nspname = ${this.pgSchema} AND t.relname = ${phys} AND NOT i.indisprimary`.execute(raw)).rows
+      : (await sql<{ n: string }>`SELECT name AS n FROM sqlite_master WHERE type = 'index' AND tbl_name = ${phys} AND sql IS NOT NULL`.execute(raw)).rows
+    return rows.map((r) => r.n)
+  }
+
   /**
    * Secondary indexes (the schema's `indexes`) only serve readers, and readers only see the live
    * instance. Every write has to update them, which made backfill writes several times slower, so an
@@ -296,11 +311,7 @@ export class Store<S extends Schema = Schema> {
    */
   private async dropSecondaryIndexes(raw: Transaction<any>) {
     for (const name of Object.keys(this.schema)) {
-      const phys = this.phys(name)
-      const rows = this.dialect === 'postgres'
-        ? (await sql<{ n: string }>`SELECT c.relname AS n FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_class t ON t.oid = i.indrelid JOIN pg_namespace ns ON ns.oid = t.relnamespace WHERE ns.nspname = ${this.pgSchema} AND t.relname = ${phys} AND NOT i.indisprimary`.execute(raw)).rows
-        : (await sql<{ n: string }>`SELECT name AS n FROM sqlite_master WHERE type = 'index' AND tbl_name = ${phys} AND sql IS NOT NULL`.execute(raw)).rows
-      for (const r of rows) await sql`DROP INDEX IF EXISTS ${this.dialect === 'postgres' ? sql.id(this.pgSchema, r.n) : sql.id(r.n)}`.execute(raw)
+      for (const n of await this.secondaryIndexes(raw, this.phys(name))) await sql`DROP INDEX IF EXISTS ${this.dialect === 'postgres' ? sql.id(this.pgSchema, n) : sql.id(n)}`.execute(raw)
     }
     this.indexesBuilt = false
   }
@@ -318,62 +329,87 @@ export class Store<S extends Schema = Schema> {
         await this.createIndexes(raw as unknown as Transaction<any>)
       })
     } else {
-      for (const ix of uniqueIndexes(this.indexSpecs())) {
-        if (this.closed) throw new Error('store closed while building indexes')
-        const state = (await sql<{ valid: boolean }>`SELECT i.indisvalid AS valid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace WHERE ns.nspname = ${this.pgSchema} AND c.relname = ${ix.name}`.execute(this.base)).rows[0]
-        if (state?.valid) continue
-        if (state) await sql`DROP INDEX CONCURRENTLY IF EXISTS ${sql.id(this.pgSchema, ix.name)}`.execute(this.base)
-        const t0 = Date.now()
-        this.building = ix.name
-        try {
-          await sql`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${sql.id(ix.name)} ON ${sql.id(this.pgSchema, ix.table)} ${ix.hash ? sql`USING hash ` : sql``}(${sql.join(ix.cols.map((c) => sql.ref(c)))})`.execute(this.base)
-        } finally {
-          this.building = undefined
-        }
-        log?.(`built index ${ix.name} in ${((Date.now() - t0) / 1000).toFixed(1)}s`)
-      }
+      await this.buildIndexesConcurrently(log)
     }
     this.indexesBuilt = true
     return true
   }
 
   /**
+   * Postgres: build any missing index CONCURRENTLY, one at a time, then drop (CONCURRENTLY) the
+   * secondary indexes that aren't in the schema anymore, such as a hash index on a column now marked
+   * `.short()`. Neither blocks readers or writers.
+   */
+  private async buildIndexesConcurrently(log?: (msg: string) => void) {
+    for (const ix of uniqueIndexes(this.indexSpecs())) {
+      if (this.closed) throw new Error('store closed while building indexes')
+      const state = (await sql<{ valid: boolean }>`SELECT i.indisvalid AS valid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace WHERE ns.nspname = ${this.pgSchema} AND c.relname = ${ix.name}`.execute(this.base)).rows[0]
+      if (state?.valid) continue
+      if (state) await sql`DROP INDEX CONCURRENTLY IF EXISTS ${sql.id(this.pgSchema, ix.name)}`.execute(this.base)
+      if (this.closed) throw new Error('store closed while building indexes')
+      const t0 = Date.now()
+      this.building = ix.name
+      try {
+        await sql`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${sql.id(ix.name)} ON ${sql.id(this.pgSchema, ix.table)} ${ix.hash ? sql`USING hash ` : sql``}(${sql.join(ix.cols.map((c) => sql.ref(c)))})`.execute(this.base)
+      } finally {
+        this.building = undefined
+      }
+      log?.(`built index ${ix.name} in ${((Date.now() - t0) / 1000).toFixed(1)}s`)
+    }
+    const keep = new Set(uniqueIndexes(this.indexSpecs()).map((ix) => ix.name))
+    // IF NOT EXISTS skips an index another process is still building: drop nothing until all are valid.
+    const valid = (await sql<{ n: string }>`SELECT c.relname AS n FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace WHERE ns.nspname = ${this.pgSchema} AND i.indisvalid`.execute(this.base)).rows
+    const missing = [...keep].filter((n) => !valid.some((r) => r.n === n))
+    if (missing.length) throw new Error(`indexes not valid yet: ${missing.join(', ')}`)
+    for (const name of Object.keys(this.schema)) {
+      for (const n of await this.secondaryIndexes(this.base as any, this.phys(name))) {
+        if (keep.has(n) || this.closed) continue
+        await sql`DROP INDEX CONCURRENTLY IF EXISTS ${sql.id(this.pgSchema, n)}`.execute(this.base)
+        log?.(`dropped index ${n} (no longer in the schema)`)
+      }
+    }
+  }
+
+  /**
    * The schema's secondary indexes. A Postgres btree entry can't exceed ~2.7 KB, so one long
    * text/hex/json value (a spam token name, calldata) would fail the write and stop the indexer.
    * Columns of those kinds get a hash index instead: no size limit, and it serves `=` / `in` lookups
-   * (not ranges or ORDER BY). Hash indexes are single-column, so a mixed index becomes a btree over
+   * (not ranges or ORDER BY). Columns marked `.short()` keep btrees: a hash index with many equal
+   * values is very slow to build and update. Hash indexes are single-column, so a mixed index becomes a btree over
    * its bounded columns plus one hash index per unbounded column. Both are named by their columns,
    * so indexes that overlap share them. The planner combines them with a bitmap AND.
    */
   private indexSpecs() {
     const pg = this.dialect === 'postgres'
-    const out: { name: string; table: string; cols: string[]; hash: boolean; replaces?: string }[] = []
+    const out: { name: string; table: string; cols: string[]; hash: boolean }[] = []
     for (const [name, def] of Object.entries(this.schema)) {
       const table = this.phys(name)
       const nameOf = (s: string) => (s.length > 60 ? `${table.slice(0, 40)}_${hashStr(s)}` : s)
       for (const idx of def.indexes as string[][]) {
         const base = nameOf(`${table}_${idx.join('_')}`)
-        const unbounded = pg ? idx.filter((c) => UNBOUNDED.has(def.columns[c]!.kind as ColumnKind)) : []
+        const unbounded = pg ? idx.filter((c) => UNBOUNDED.has(def.columns[c]!.kind as ColumnKind) && !def.columns[c]!.isShort) : []
         if (unbounded.length === 0) {
           out.push({ name: base, table, cols: idx, hash: false })
           continue
         }
         const bounded = idx.filter((c) => !unbounded.includes(c))
-        if (bounded.length) out.push({ name: nameOf(`${table}_${bounded.join('_')}`), table, cols: bounded, hash: false, replaces: base })
-        for (const c of unbounded) out.push({ name: nameOf(`${table}_${c}_hash`), table, cols: [c], hash: true, replaces: base })
+        if (bounded.length) out.push({ name: nameOf(`${table}_${bounded.join('_')}`), table, cols: bounded, hash: false })
+        for (const c of unbounded) out.push({ name: nameOf(`${table}_${c}_hash`), table, cols: [c], hash: true })
       }
     }
     // Overlapping indexes share a name: build each once.
     return out
   }
 
+  /** SQLite: create the schema's indexes and drop ones it no longer has. */
   private async createIndexes(raw: Transaction<any>) {
-    const pg = this.dialect === 'postgres'
-    const specs = this.indexSpecs()
-    // Tables created by older versions have a btree under the plain name: replace it.
-    for (const old of new Set(specs.flatMap((ix) => (ix.replaces ? [ix.replaces] : [])))) await sql`DROP INDEX IF EXISTS ${pg ? sql.id(this.pgSchema, old) : sql.id(old)}`.execute(raw)
-    for (const ix of uniqueIndexes(specs)) {
-      await sql`CREATE INDEX IF NOT EXISTS ${sql.id(ix.name)} ON ${pg ? sql.id(this.pgSchema, ix.table) : sql.id(ix.table)} ${ix.hash ? sql`USING hash ` : sql``}(${sql.join(ix.cols.map((c) => sql.ref(c)))})`.execute(raw)
+    const specs = uniqueIndexes(this.indexSpecs())
+    for (const ix of specs) {
+      await sql`CREATE INDEX IF NOT EXISTS ${sql.id(ix.name)} ON ${sql.id(ix.table)} (${sql.join(ix.cols.map((c) => sql.ref(c)))})`.execute(raw)
+    }
+    const keep = new Set(specs.map((ix) => ix.name))
+    for (const name of Object.keys(this.schema)) {
+      for (const n of await this.secondaryIndexes(raw, this.phys(name))) if (!keep.has(n)) await sql`DROP INDEX IF EXISTS ${sql.id(n)}`.execute(raw)
     }
   }
 
@@ -404,6 +440,7 @@ export class Store<S extends Schema = Schema> {
     if (this.building && this.dialect === 'postgres') {
       await sql`SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND datname = current_database() AND query LIKE ${`CREATE INDEX CONCURRENTLY IF NOT EXISTS "${this.building}"%`}`.execute(this.base).catch(() => {})
     }
+    await this.reconciled
     await this.release()
     await this.base.destroy()
   }
