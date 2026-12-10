@@ -311,7 +311,7 @@ class ChainSync {
   cursor = 0n
   finalized = 0n
   watcher?: HeadWatcher
-  readonly metrics = { reorgs: 0, revertedWrites: 0, tipBlocks: 0, tipBlocksSkippedByBloom: 0, logs: 0 }
+  readonly metrics = { reorgs: 0, revertedWrites: 0, tipBlocks: 0, tipBlocksSkippedByBloom: 0, logs: 0, commitMs: 0 }
   private placements: Placement[]
   private sources = new Map<string, Source[]>() // address -> sources
   private factories = new Map<string, FactoryWatch[]>() // address -> factory specs it is watched for
@@ -1022,7 +1022,9 @@ class ChainSync {
           }
           await s.setCursor(this.id, to)
           await s.setSyncInfo(this.id, this.syncInfo())
+          const tc = performance.now()
           await s.commit()
+          this.metrics.commitMs += performance.now() - tc
           this.cursor = to
           this.newChildren = this.newChildren.filter((c) => !children.includes(c))
           this.lateCoverage = this.lateCoverage.filter((c) => !lateCov.includes(c))
@@ -1134,14 +1136,24 @@ class ChainSync {
       item.p.catch(() => {}) // surfaced when awaited
       return item
     }
+    // Where the time goes between status lines: waiting on RPC, applying (handlers and their
+    // database reads), and committing.
+    let waitMs = 0
+    let applyMs = 0
     const take = async () => {
       const item = queue.shift()!
+      const tw = performance.now()
       const chunk = await item.p
+      waitMs += performance.now() - tw
       if (chunk.to < item.until) queue.unshift(fetchItem(chunk.to + 1n, item.until))
       return chunk
     }
     let next = from
     let lastLog = 0
+    let commit0 = this.metrics.commitMs
+    let reads0 = this.store.stats.dbReads
+    let readMs0 = this.store.stats.dbReadMs
+    let evict0 = this.store.stats.evictions
     while ((next <= to || queue.length > 0) && !this.stopped) {
       while (queue.length < this.cfg.concurrency && next <= to) {
         const f = next
@@ -1156,12 +1168,23 @@ class ChainSync {
         chunk = await take()
         logs = logs.concat(await this.resolveChildren(chunk.logs, chunk.from, chunk.to, chunk.fetched))
       }
+      const ta = performance.now()
       await this.applyRange(chunk.to, logs, [])
+      applyMs += performance.now() - ta
       if (Date.now() - lastLog > 5_000 || chunk.to === to) {
         lastLog = Date.now()
         const secs = (Date.now() - t0) / 1000
         const logs = this.metrics.logs - logs0
-        this.log(`backfill ${pct(chunk.to)} block ${chunk.to} (${to - chunk.to} left) range~${this.rangeEstimate} logs=${logs} (${Math.round(logs / Math.max(secs, 1))}/s) rpc=${this.totalRequests()} ${secs.toFixed(1)}s`)
+        const st = this.store.stats
+        const s = (ms: number) => (ms / 1000).toFixed(1)
+        const clears = st.evictions - evict0
+        const time = `rpc ${s(waitMs)}s · apply ${s(applyMs - this.metrics.commitMs + commit0)}s (${st.dbReads - reads0} reads, ${s(st.dbReadMs - readMs0)}s) · commit ${s(this.metrics.commitMs - commit0)}s${clears ? ` · cache clears ${clears}` : ''}`
+        this.log(`backfill ${pct(chunk.to)} block ${chunk.to} (${to - chunk.to} left) range~${this.rangeEstimate} logs=${logs} (${Math.round(logs / Math.max(secs, 1))}/s) rpc=${this.totalRequests()} ${secs.toFixed(1)}s · ${time}`)
+        waitMs = applyMs = 0
+        commit0 = this.metrics.commitMs
+        reads0 = st.dbReads
+        readMs0 = st.dbReadMs
+        evict0 = st.evictions
       }
     }
   }

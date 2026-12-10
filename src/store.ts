@@ -124,6 +124,8 @@ export class Store<S extends Schema = Schema> {
   leaseLost = false
   /** True when this process took the instance over from a running process with the same build. */
   tookOver = false
+  /** Row lookups that went to the database (row cache and key filter missed), the time they took, and cache clears. */
+  readonly stats = { dbReads: 0, dbReadMs: 0, evictions: 0 }
   /** Block currently being processed; undo entries are recorded when it is above the unit's finalized block. */
   currentBlock = 0n
   private base: Kysely<any>
@@ -481,6 +483,7 @@ export class Store<S extends Schema = Schema> {
     this.pendingCachedTo = undefined
   }
   private evict() {
+    if (this.cacheRows > 0) this.stats.evictions++
     this.cache.clear()
     this.cacheRows = 0
     this.complete.clear()
@@ -629,7 +632,10 @@ export class Store<S extends Schema = Schema> {
     const enc = this.enc(table, pk)
     const where = sql.join(Object.entries(enc).map(([c, v]) => sql`${sql.ref(c)} = ${v}`), sql` AND `)
     const gen = this.keyFilterGen.get(table) ?? 0
+    const t0 = performance.now()
     const r = (await sql<AnyRow>`SELECT * FROM ${this.tableRef(table)} WHERE ${where}`.execute(this.base)).rows[0]
+    this.stats.dbReads++
+    this.stats.dbReadMs += performance.now() - t0
     // A truncate or revert ran meanwhile: the result may be stale, so look again.
     if ((this.keyFilterGen.get(table) ?? 0) !== gen) return this.load(table, key, pk)
     const row = r ? (this.decode(table, r) as AnyRow) : null
