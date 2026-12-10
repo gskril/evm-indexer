@@ -141,6 +141,11 @@ export type IndexerConfig<S extends Schema = Schema, C = Record<string, Contract
   pool?: PgPoolOptions
   /** Row cache size before the least recently used rows are dropped. Default 250k rows. */
   maxCacheRows?: number
+  /**
+   * Tables to load whole into the row cache at startup, if they fit under maxCacheRows, so backfill
+   * reads them from memory instead of one query per row. Size maxCacheRows and memory to match.
+   */
+  preload?: (keyof S & string)[]
   /** Row-cache misses on a table without a key filter before one is built by a full key scan (tables empty at startup get one right away). Default 1000. */
   keyFilterAfterMisses?: number
   log?: (msg: string) => void
@@ -1709,11 +1714,17 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
   private async run() {
     this._buildId ??= this.fingerprint().slice(2, 12)
     if (!this._store) await Promise.all(Object.values(this.chains).filter((c) => c.hasContracts).map((c) => c.preflightEarly()))
+    const opening = !this._store
     this._store ??= await Store.open(this.cfg.database, this.cfg.schema, { buildHash: this._buildId, pgSchema: this.cfg.databaseSchema, leaseMs: this.cfg.leaseMs, maxCacheRows: this.cfg.maxCacheRows, keyFilterAfterMisses: this.cfg.keyFilterAfterMisses, pool: this.cfg.pool, log: this.log, onLeaseLost: () => void this.fail(new LeaseLostError(`instance ${this._store?.id} was taken over by another process`)) })
     this.log(`database: ${describeDatabase(this.cfg.database, this.cfg.databaseSchema)}`)
     const prevLive = this.store.liveBuild
     const inst = this.store.tookOver ? ` (took over instance ${this.store.id} from an older process with this build)` : this.store.id !== this.buildId ? ` as instance ${this.store.id}` : ''
     this.log(`build ${this.buildId}${inst}${prevLive && prevLive !== this.store.id ? `; live instance ${prevLive} keeps serving until this one catches up` : ''}`)
+    if (opening) {
+      const dropped = await this.store.pruneStale(this.cfg.keepBuilds ?? 1)
+      if (dropped.length) this.log(`dropped stale instances ${dropped.join(', ')}`)
+      if (this.cfg.preload?.length) await this.store.preload(this.cfg.preload)
+    }
     const chains = Object.values(this.chains).filter((c) => c.hasContracts)
     if (chains.length === 0) throw new Error('no contracts configured')
     await Promise.all(chains.map((c) => c.prepare()))
