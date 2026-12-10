@@ -220,17 +220,20 @@ export class Store<S extends Schema = Schema> {
         // older one's next write fails the lease check, so it stops instead of replaying into new tables.
         const rows = await q.selectFrom('_builds').select(['id', 'heartbeat_at']).where('hash', '=', opts.buildHash).execute()
         const free = rows.filter((r) => now - Number(r.heartbeat_at) > leaseMs)
-        const candidates = free.length > 0 ? free : rows
         let id = opts.buildHash
-        if (candidates.length > 0) {
-          // Prefer the most advanced one (sum of chain cursors as a rough measure).
+        let held = false
+        if (rows.length > 0) {
+          // The most advanced one (sum of chain cursors as a rough measure), held or not: a stale
+          // instance far behind a running one would mean replaying what the running one already has.
+          // On a tie, prefer a free one so nothing is taken over needlessly.
           const score = async (bid: string) => (await q.selectFrom('_meta').select('value').where('key', 'like', `cursor:${bid}:%`).execute()).reduce((a, r) => a + BigInt(r.value), 0n)
-          const scores = await Promise.all(candidates.map((r) => score(r.id)))
-          id = candidates[scores.indexOf(scores.reduce((a, b) => (b > a ? b : a)))]!.id
+          const ranked = await Promise.all(rows.map(async (r) => ({ id: r.id, held: !free.includes(r), score: await score(r.id) })))
+          ranked.sort((a, b) => (a.score !== b.score ? (b.score > a.score ? 1 : -1) : Number(a.held) - Number(b.held)))
+          ;({ id, held } = ranked[0]!)
         }
         store = new Store(base, pg ? 'postgres' : 'sqlite', schema, id, opts)
         store.startedAt = now
-        store.tookOver = free.length === 0 && rows.length > 0
+        store.tookOver = held
         const tables = JSON.stringify(Object.keys(schema))
         await q
           .insertInto('_builds')

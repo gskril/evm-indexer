@@ -618,6 +618,24 @@ test('same build started while the old process still runs: the new process takes
   expect(await viewState(ix2)).toEqual(truth(c))
 })
 
+test('a stale instance far behind does not win over the running, more advanced one', async () => {
+  const c = chain(30, every3)
+  c.finalizedLag = 5
+  const db = { ...sharedDb(), leaseMs: 1500 }
+  const ix1 = indexer(c, db)
+  await ix1.start()
+  await until(() => ix1.status().ready)
+  // A leftover instance of the same build from an earlier overlapping deploy, long stopped and far behind.
+  const stale = `${ix1.buildId}r1`
+  await ix1.store.k.insertInto('_builds').values({ id: stale, hash: ix1.buildId, owner: 'gone', created_at: 0, started_at: 0, heartbeat_at: 0, tables: '[]' }).execute()
+  await ix1.store.k.insertInto('_meta').values({ key: `cursor:${stale}:${c.chainId}`, value: '1' }).execute()
+
+  const ix2 = indexer(c, db)
+  await ix2.start()
+  expect(ix2.store.id).toBe(ix1.store.id)
+  await ix1.done
+})
+
 test('a same-build process with broken RPCs fails before taking over the running one', async () => {
   const c = chain(20, every3)
   c.finalizedLag = 5
