@@ -1471,7 +1471,6 @@ class ChainSync {
       await this.applyRange(end, logs, [], { cache: false })
       replayed += logs.length
       b = end
-      // A long replay is otherwise silent for many minutes; log progress like the backfill does.
       if (Date.now() - lastLog > REPLAY_PROGRESS_MS && b < X) {
         lastLog = Date.now()
         const secs = (Date.now() - t0) / 1000
