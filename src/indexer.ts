@@ -1136,7 +1136,7 @@ class ChainSync {
       item.p.catch(() => {}) // surfaced when awaited
       return item
     }
-    // Where the time goes between status lines: waiting on RPC, running handlers (including their
+    // Where the time goes between status lines: waiting on RPC, applying (handlers and their
     // database reads), and committing.
     let waitMs = 0
     let applyMs = 0
@@ -1177,7 +1177,8 @@ class ChainSync {
         const logs = this.metrics.logs - logs0
         const st = this.store.stats
         const s = (ms: number) => (ms / 1000).toFixed(1)
-        const time = `time: rpc wait ${s(waitMs)}s, handlers ${s(applyMs - this.metrics.commitMs + commit0)}s (db reads ${st.dbReads - reads0} in ${s(st.dbReadMs - readMs0)}s), commit ${s(this.metrics.commitMs - commit0)}s; cache clears ${st.evictions - evict0}`
+        const clears = st.evictions - evict0
+        const time = `rpc ${s(waitMs)}s · apply ${s(applyMs - this.metrics.commitMs + commit0)}s (${st.dbReads - reads0} reads, ${s(st.dbReadMs - readMs0)}s) · commit ${s(this.metrics.commitMs - commit0)}s${clears ? ` · cache clears ${clears}` : ''}`
         this.log(`backfill ${pct(chunk.to)} block ${chunk.to} (${to - chunk.to} left) range~${this.rangeEstimate} logs=${logs} (${Math.round(logs / Math.max(secs, 1))}/s) rpc=${this.totalRequests()} ${secs.toFixed(1)}s · ${time}`)
         waitMs = applyMs = 0
         commit0 = this.metrics.commitMs
