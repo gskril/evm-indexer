@@ -346,6 +346,7 @@ export class Store<S extends Schema = Schema> {
       const state = (await sql<{ valid: boolean }>`SELECT i.indisvalid AS valid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace WHERE ns.nspname = ${this.pgSchema} AND c.relname = ${ix.name}`.execute(this.base)).rows[0]
       if (state?.valid) continue
       if (state) await sql`DROP INDEX CONCURRENTLY IF EXISTS ${sql.id(this.pgSchema, ix.name)}`.execute(this.base)
+      if (this.closed) throw new Error('store closed while building indexes')
       const t0 = Date.now()
       this.building = ix.name
       try {
@@ -356,6 +357,10 @@ export class Store<S extends Schema = Schema> {
       log?.(`built index ${ix.name} in ${((Date.now() - t0) / 1000).toFixed(1)}s`)
     }
     const keep = new Set(uniqueIndexes(this.indexSpecs()).map((ix) => ix.name))
+    // IF NOT EXISTS skips an index another process is still building: drop nothing until all are valid.
+    const valid = (await sql<{ n: string }>`SELECT c.relname AS n FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace WHERE ns.nspname = ${this.pgSchema} AND i.indisvalid`.execute(this.base)).rows
+    const missing = [...keep].filter((n) => !valid.some((r) => r.n === n))
+    if (missing.length) throw new Error(`indexes not valid yet: ${missing.join(', ')}`)
     for (const name of Object.keys(this.schema)) {
       for (const n of await this.secondaryIndexes(this.base as any, this.phys(name))) {
         if (keep.has(n) || this.closed) continue
