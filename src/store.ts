@@ -65,7 +65,7 @@ export type StoreOptions = {
   leaseMs?: number
   /** Called once when the heartbeat finds that a newer process with the same build took over this instance. */
   onLeaseLost?: () => void
-  /** Evict the row cache after a flush when it holds more rows than this. Default 250k. */
+  /** Trim the row cache (least recently used rows first) after a flush when it holds more rows than this. Default 250k. */
   maxCacheRows?: number
   /**
    * Build a non-empty table's key filter only after this many lookups missed the row cache (default
@@ -507,7 +507,7 @@ export class Store<S extends Schema = Schema> {
     }
     if (this.pendingCachedTo !== undefined) this.cachedTo.set(u.chainId, this.pendingCachedTo)
     this.resetUnit()
-    if (this.cacheRows > this.maxCacheRows) this.evict()
+    if (this.cacheRows > this.maxCacheRows) this.trimCache()
   }
   rollback() {
     this.resetUnit()
@@ -531,6 +531,27 @@ export class Store<S extends Schema = Schema> {
     this.cache.clear()
     this.cacheRows = 0
     this.complete.clear()
+  }
+  /**
+   * Drop the least recently used rows until the cache is at 3/4 of maxCacheRows. Clearing it all
+   * would also drop the hot rows (popular parents, resolvers) and each would cost a query again.
+   * Only called right after a commit, so every cached row is clean.
+   */
+  private trimCache() {
+    this.stats.evictions++
+    const target = Math.floor(this.maxCacheRows * 0.75)
+    const drop = this.cacheRows - target
+    for (const [table, t] of this.cache) {
+      // Each table gives up its share; Maps iterate in insertion order and hits re-insert, so oldest first.
+      let n = Math.ceil((drop * t.size) / this.cacheRows)
+      if (n > 0) this.complete.delete(table)
+      for (const key of t.keys()) {
+        if (n-- <= 0) break
+        t.delete(key)
+      }
+    }
+    this.cacheRows = 0
+    for (const t of this.cache.values()) this.cacheRows += t.size
   }
 
   private async flushRows(q: Transaction<Internal>) {
@@ -655,7 +676,13 @@ export class Store<S extends Schema = Schema> {
   // ---------- row cache ----------
   private cached(table: string, key: string): AnyRow | null | undefined {
     const t = this.cache.get(table)
-    if (t?.has(key)) return t.get(key)!
+    if (t?.has(key)) {
+      // Move to the end: trimCache() drops from the front.
+      const row = t.get(key)!
+      t.delete(key)
+      t.set(key, row)
+      return row
+    }
     return this.complete.has(table) ? null : undefined
   }
   private setCached(table: string, key: string, row: AnyRow | null) {

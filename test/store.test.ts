@@ -119,6 +119,26 @@ test('keys written before a deferred filter build (committed, dirty, or during t
   await s.close()
 })
 
+test('a full row cache drops its least recently used rows, not all of them', async () => {
+  const d = db()
+  const s = await open(d, 8)
+  await unit(s, async () => {
+    for (let i = 0; i < 8; i++) await s.insert('acct', { id: hex(i), v: BigInt(i) })
+  })
+  await unit(s, async () => {
+    await s.find('acct', { id: hex(0) }) // recently used: kept
+    await s.insert('acct', { id: hex(8), v: 8n }) // 9 rows > 8: trimmed to 6
+  })
+  const reads = s.stats.dbReads
+  expect((await s.find('acct', { id: hex(0) }))?.v).toBe(0n)
+  expect((await s.find('acct', { id: hex(8) }))?.v).toBe(8n)
+  expect(s.stats.dbReads).toBe(reads)
+  expect((await s.find('acct', { id: hex(1) }))?.v).toBe(1n) // dropped: read back from the database
+  expect(s.stats.dbReads).toBe(reads + 1)
+  expect(await s.find('acct', { id: hex(99) })).toBeUndefined()
+  await s.close()
+})
+
 test('text keys with lone surrogates match the stored (U+FFFD) value', async () => {
   const d = db()
   let s = await open(d)

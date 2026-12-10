@@ -139,7 +139,7 @@ export type IndexerConfig<S extends Schema = Schema, C = Record<string, Contract
   leaseMs?: number
   /** Postgres pool settings. Default: 10 connections, closed after 300 s idle, replaced every 3600 s. */
   pool?: PgPoolOptions
-  /** Row cache size before eviction. Default 250k rows. */
+  /** Row cache size before the least recently used rows are dropped. Default 250k rows. */
   maxCacheRows?: number
   /** Row-cache misses on a table without a key filter before one is built by a full key scan (tables empty at startup get one right away). Default 1000. */
   keyFilterAfterMisses?: number
