@@ -201,6 +201,29 @@ describe.skipIf(!PG)('postgres pool', () => {
   }, 15_000)
 })
 
+test('secondary indexes exist only once an instance goes live', async () => {
+  const sch = { item: table({ id: t.int().primaryKey(), owner: t.hex() }, { indexes: [['owner']] }) }
+  const d = db()
+  const opts = { buildHash: 'b1', pgSchema: d.pgSchema, log: () => {} }
+  const secondary = async (s: Store<typeof sch>) => {
+    const phys = s.phys('item')
+    const { sql } = await import('kysely')
+    const rows = PG
+      ? (await sql<{ n: string }>`SELECT indexname AS n FROM pg_indexes WHERE schemaname = ${d.pgSchema} AND tablename = ${phys} AND indexname NOT LIKE '%_pk'`.execute(s.k)).rows
+      : (await sql<{ n: string }>`SELECT name AS n FROM sqlite_master WHERE type = 'index' AND tbl_name = ${phys} AND sql IS NOT NULL`.execute(s.k)).rows
+    return rows.length
+  }
+  let s = await Store.open(d.database, sch, opts)
+  expect(await secondary(s)).toBe(0) // backfilling: no index to maintain
+  await s.ensureIndexes()
+  expect(await secondary(s)).toBe(1)
+  expect(await s.publish()).toBe(true)
+  await s.close()
+  s = await Store.open(d.database, sch, opts) // the live instance keeps them on restart
+  expect(await secondary(s)).toBe(1)
+  await s.close()
+})
+
 test('indexed text, hex and json columns accept values too big for a Postgres btree', async () => {
   const tokens = {
     token: table(
@@ -211,17 +234,11 @@ test('indexed text, hex and json columns accept values too big for a Postgres bt
   const d = db()
   const opts = { buildHash: 'b1', pgSchema: d.pgSchema, maxCacheRows: 0, keyFilterAfterMisses: 0, log: () => {} }
   if (PG) {
-    // A table from an older version, with plain btree indexes under the original names.
+    // A table from an older version, with a plain btree index: an instance that isn't live drops it.
     const s0 = await Store.open(d.database, tokens, opts)
     await s0.close()
     const sql = new SQL(PG)
-    const rows = await sql.unsafe(`SELECT indexname FROM pg_indexes WHERE schemaname = '${d.pgSchema}' AND tablename LIKE 'token%' AND indexname LIKE '%_hash'`)
-    const phys = (rows[0].indexname as string).replace(/_(name|data|meta)_hash$/, '')
-    await sql.unsafe(`DROP INDEX ${rows.map((r: any) => `"${d.pgSchema}"."${r.indexname}"`).join(', ')}`)
-    await sql.unsafe(`DROP INDEX IF EXISTS "${d.pgSchema}"."${phys}_chainId"`)
-    for (const cols of [['name'], ['chainId', 'name'], ['meta']]) {
-      await sql.unsafe(`CREATE INDEX "${phys}_${cols.join('_')}" ON "${d.pgSchema}"."${phys}" (${cols.map((c) => `"${c}"`).join(', ')})`)
-    }
+    await sql.unsafe(`CREATE INDEX "token_old_name" ON "${d.pgSchema}"."${s0.phys('token')}" ("name")`)
     await sql.close()
   }
   const s = await Store.open(d.database, tokens, opts)
@@ -231,6 +248,7 @@ test('indexed text, hex and json columns accept values too big for a Postgres bt
     await s.insert('token', { id: 1, chainId: 1, name: long, data, meta: { s: long } })
   })
   expect((await s.find('token', { id: 1 }))?.name).toBe(long)
+  await s.ensureIndexes() // as before going live
   await s.close()
   if (PG) {
     const sql = new SQL(PG)

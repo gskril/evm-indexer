@@ -1767,6 +1767,11 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
   private async goLive() {
     if (this.superseded || this.published) return
     const prev = this.store.liveBuild
+    if (prev !== this.store.id) {
+      const t0 = Date.now()
+      // Under the lock: CREATE INDEX blocks writes to its table, so other chains' commits wait rather than deadlock.
+      if (await this.lock.run(() => this.store.ensureIndexes())) this.log(`built indexes for instance ${this.store.id} in ${((Date.now() - t0) / 1000).toFixed(1)}s`)
+    }
     if (!(await this.store.publish())) {
       this.superseded = true
       return this.log(`not taking the views: newer instance ${this.store.liveBuild} is live`)

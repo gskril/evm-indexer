@@ -133,6 +133,8 @@ export class Store<S extends Schema = Schema> {
   private unitChain?: { chainId: number; finalized: bigint }
   private cachedTo = new Map<number, bigint>()
   private _liveBuild?: string
+  /** Whether this instance's secondary indexes exist (see dropSecondaryIndexes). */
+  private indexesBuilt = false
   private startedAt = Date.now()
   private heartbeat?: ReturnType<typeof setInterval>
   private pkCols: Record<string, string[]> = {}
@@ -243,6 +245,11 @@ export class Store<S extends Schema = Schema> {
           .onConflict((oc) => oc.column('id').doUpdateSet({ owner: store.owner, started_at: now, heartbeat_at: now, tables }))
           .execute()
         await store.createTables(raw)
+        const live = (await q.selectFrom('_meta').select('value').where('key', '=', 'live_build').executeTakeFirst())?.value
+        // A live instance keeps (or gets) its indexes; any other drops them until it goes live.
+        if (live === id) await store.createIndexes(raw)
+        else await store.dropSecondaryIndexes(raw)
+        store.indexesBuilt = live === id
         for (const t of Object.keys(schema)) {
           const any = await sql`SELECT 1 FROM ${store.tableRef(t)} LIMIT 1`.execute(raw)
           if (any.rows.length === 0) {
@@ -274,6 +281,39 @@ export class Store<S extends Schema = Schema> {
         ct = ct.addColumn(c, sql.raw(type) as any, (b) => (col.isNotNull ? b.notNull() : b))
       }
       await ct.addPrimaryKeyConstraint(`${this.phys(name)}_pk`.slice(0, 60), def.primaryKey as any).execute()
+    }
+  }
+
+  /**
+   * Secondary indexes (the schema's `indexes`) only serve readers, and readers only see the live
+   * instance. Every write has to update them, which made backfill writes several times slower, so an
+   * instance that isn't live has none: they are built once by ensureIndexes(), just before it goes live.
+   */
+  private async dropSecondaryIndexes(raw: Transaction<any>) {
+    for (const name of Object.keys(this.schema)) {
+      const phys = this.phys(name)
+      const rows = this.dialect === 'postgres'
+        ? (await sql<{ n: string }>`SELECT c.relname AS n FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_class t ON t.oid = i.indrelid JOIN pg_namespace ns ON ns.oid = t.relnamespace WHERE ns.nspname = ${this.pgSchema} AND t.relname = ${phys} AND NOT i.indisprimary`.execute(raw)).rows
+        : (await sql<{ n: string }>`SELECT name AS n FROM sqlite_master WHERE type = 'index' AND tbl_name = ${phys} AND sql IS NOT NULL`.execute(raw)).rows
+      for (const r of rows) await sql`DROP INDEX IF EXISTS ${this.dialect === 'postgres' ? sql.id(this.pgSchema, r.n) : sql.id(r.n)}`.execute(raw)
+    }
+    this.indexesBuilt = false
+  }
+
+  /** Build the schema's secondary indexes if missing (true if it built them). Called before this instance goes live. */
+  async ensureIndexes() {
+    if (this.indexesBuilt) return false
+    await this.k.transaction().execute(async (raw) => {
+      await this.createIndexes(raw as unknown as Transaction<any>)
+    })
+    this.indexesBuilt = true
+    return true
+  }
+
+  private async createIndexes(raw: Transaction<any>) {
+    const pg = this.dialect === 'postgres'
+    const ddl = pg ? raw.schema.withSchema(this.pgSchema) : raw.schema
+    for (const [name, def] of Object.entries(this.schema)) {
       const nameOf = (s: string) => (s.length > 60 ? `${this.phys(name).slice(0, 40)}_${hashStr(s)}` : s)
       for (const idx of def.indexes as string[][]) {
         const base = `${this.phys(name)}_${idx.join('_')}`
