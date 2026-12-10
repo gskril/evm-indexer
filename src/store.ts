@@ -125,7 +125,7 @@ export class Store<S extends Schema = Schema> {
   /** True when this process took the instance over from a running process with the same build. */
   tookOver = false
   /** Row lookups that went to the database (row cache and key filter missed), the time they took, and cache clears. */
-  readonly stats = { dbReads: 0, dbReadMs: 0, evictions: 0 }
+  readonly stats = { dbReads: 0, dbReadMs: 0, evictions: 0, rowWriteMs: 0, logWriteMs: 0 }
   /** Block currently being processed; undo entries are recorded when it is above the unit's finalized block. */
   currentBlock = 0n
   private base: Kysely<any>
@@ -447,9 +447,13 @@ export class Store<S extends Schema = Schema> {
     try {
       await this.k.transaction().execute(async (q) => {
         await this.assertLease(q)
+        let t = performance.now()
         await this.flushRows(q)
+        this.stats.rowWriteMs += performance.now() - t
         if (this.undo.length) await this.bulkInsert(q, '_undo', ['build', 'chain_id', 'block', 'tbl', 'pk', 'prev'], ['text', 'int', 'int', 'text', 'text', 'text'], this.undo, sql``)
+        t = performance.now()
         if (this.logs.length) await this.bulkInsert(q, '_logs', [...LOG_COLS], LOG_KINDS, this.logs.map((l) => logValues(u.chainId, l)), sql`ON CONFLICT DO NOTHING`)
+        this.stats.logWriteMs += performance.now() - t
         if (this.pending.length) await this.bulkInsert(q, '_pending_logs', ['build', ...LOG_COLS], ['text', ...LOG_KINDS], this.pending.map((l) => [this.id, ...logValues(u.chainId, l)]), sql`ON CONFLICT DO NOTHING`)
         for (const op of this.ops) await op(q)
         if (this.hashWrites.size) {

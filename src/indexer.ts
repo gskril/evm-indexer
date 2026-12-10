@@ -1154,6 +1154,8 @@ class ChainSync {
     let reads0 = this.store.stats.dbReads
     let readMs0 = this.store.stats.dbReadMs
     let evict0 = this.store.stats.evictions
+    let rows0 = this.store.stats.rowWriteMs
+    let logw0 = this.store.stats.logWriteMs
     while ((next <= to || queue.length > 0) && !this.stopped) {
       while (queue.length < this.cfg.concurrency && next <= to) {
         const f = next
@@ -1178,13 +1180,15 @@ class ChainSync {
         const st = this.store.stats
         const s = (ms: number) => (ms / 1000).toFixed(1)
         const clears = st.evictions - evict0
-        const time = `rpc ${s(waitMs)}s · apply ${s(applyMs - this.metrics.commitMs + commit0)}s (${st.dbReads - reads0} reads, ${s(st.dbReadMs - readMs0)}s) · commit ${s(this.metrics.commitMs - commit0)}s${clears ? ` · cache clears ${clears}` : ''}`
+        const time = `rpc ${s(waitMs)}s · apply ${s(applyMs - this.metrics.commitMs + commit0)}s (${st.dbReads - reads0} reads, ${s(st.dbReadMs - readMs0)}s) · commit ${s(this.metrics.commitMs - commit0)}s (rows ${s(st.rowWriteMs - rows0)}s, log cache ${s(st.logWriteMs - logw0)}s)${clears ? ` · cache clears ${clears}` : ''}`
         this.log(`backfill ${pct(chunk.to)} block ${chunk.to} (${to - chunk.to} left) range~${this.rangeEstimate} logs=${logs} (${Math.round(logs / Math.max(secs, 1))}/s) rpc=${this.totalRequests()} ${secs.toFixed(1)}s · ${time}`)
         waitMs = applyMs = 0
         commit0 = this.metrics.commitMs
         reads0 = st.dbReads
         readMs0 = st.dbReadMs
         evict0 = st.evictions
+        rows0 = st.rowWriteMs
+        logw0 = st.logWriteMs
       }
     }
   }
