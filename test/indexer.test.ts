@@ -598,7 +598,7 @@ const countInternal = async (ix: any, table: string, where = '1 = 1') => {
   return Number(r.rows[0]!.c)
 }
 
-test('same build started while the old process still runs: new tables, new process takes the views, old one never takes them back', async () => {
+test('same build started while the old process still runs: the new process takes over its tables and the old one stops', async () => {
   const c = chain(60, every3)
   c.finalizedLag = 5
   const db = { ...sharedDb(), leaseMs: 1500 }
@@ -606,19 +606,31 @@ test('same build started while the old process still runs: new tables, new proce
   await ix1.start()
   await until(() => ix1.status().ready)
 
-  const ix2 = indexer(c, db) // e.g. a redeploy that only changed an env var
+  const ix2 = indexer(c, db) // e.g. an overlapping redeploy that only changed an env var
   expect(ix2.buildId).toBe(ix1.buildId)
   await ix2.start()
-  await until(() => ix2.status().ready)
-  expect(ix2.store.id).not.toBe(ix1.store.id) // ix1 holds the lease on its tables
-  expect(ix2.store.liveBuild).toBe(ix2.store.id)
+  expect(ix2.store.id).toBe(ix1.store.id) // same tables, resumed from ix1's cursor
+  await ix1.done // resolves rather than rejects, so the old process can exit 0
+  expect(ix1.status().phase).toBe('stopped')
 
   for (let i = 0; i < 5; i++) { c.mine([{ who: A, amount: 2n }]); await Bun.sleep(30) }
-  await until(() => at(ix1) === BigInt(c.head()) && at(ix2) === BigInt(c.head()))
-  await until(() => !ix1.status().ready) // its heartbeat sees it is no longer live
-  expect(ix1.status().liveBuild).toBe(ix2.store.id)
-  expect(await state(ix1)).toEqual(truth(c)) // the old process kept its own tables correct
+  await until(() => ix2.status().ready && at(ix2) === BigInt(c.head()))
   expect(await viewState(ix2)).toEqual(truth(c))
+})
+
+test('a same-build process with broken RPCs fails before taking over the running one', async () => {
+  const c = chain(20, every3)
+  c.finalizedLag = 5
+  const db = sharedDb()
+  const ix1 = indexer(c, db)
+  await ix1.start()
+  await until(() => ix1.status().ready)
+  const ix2 = indexer(c, { ...db, rpc: 'http://127.0.0.1:1' }) // e.g. a redeploy with a bad RPC_URL
+  expect(ix2.buildId).toBe(ix1.buildId)
+  await expect(ix2.start()).rejects.toThrow()
+  c.mine([{ who: A, amount: 1n }])
+  await until(() => at(ix1) === BigInt(c.head()))
+  expect(ix1.status()).toMatchObject({ phase: 'live', ready: true })
 })
 
 test('a reorg seen by one process only reverts its own tables; the shared cache holds finalized logs only', async () => {
@@ -900,7 +912,7 @@ test('stopAtBlock above finality stops at that block while following the tip', a
   expect(ix.status()).toMatchObject({ phase: 'stopped', ready: true })
 })
 
-test('a process whose lease was taken over stops writing (fencing)', async () => {
+test('a process whose lease was taken over stops writing and stops cleanly (fencing)', async () => {
   const c = chain(20, every3)
   c.finalizedLag = 5
   const ix = indexer(c, sharedDb())
@@ -908,9 +920,12 @@ test('a process whose lease was taken over stops writing (fencing)', async () =>
   await until(() => ix.status().ready)
   await ix.store.k.updateTable('_builds').set({ owner: 'someone-else' }).where('id', '=', ix.store.id).execute()
   c.mine([{ who: A, amount: 1n }])
-  await until(() => ix.status().phase === 'failed')
-  expect(ix.status().lastError).toContain('taken over')
-  expect((await get(ix, '/health')).status).toBe(503)
+  await ix.done // stops without failing: the process that took over keeps the tables
+  expect(ix.status().phase).toBe('stopped')
+  const before = at(ix)
+  c.mine([{ who: A, amount: 1n }])
+  await Bun.sleep(200)
+  expect(at(ix)).toBe(before)
 })
 
 test('table names that would exceed Postgres identifier limits are rejected', async () => {

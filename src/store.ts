@@ -63,6 +63,8 @@ export type StoreOptions = {
   pgSchema?: string
   /** An instance whose heartbeat is older than this is considered gone. Default 30s. */
   leaseMs?: number
+  /** Called once when the heartbeat finds that a newer process with the same build took over this instance. */
+  onLeaseLost?: () => void
   /** Evict the row cache after a flush when it holds more rows than this. Default 250k. */
   maxCacheRows?: number
   /**
@@ -120,6 +122,8 @@ export class Store<S extends Schema = Schema> {
   readonly owner = crypto.randomUUID()
   /** Set when another process has taken over this instance's tables; every write then fails. */
   leaseLost = false
+  /** True when this process took the instance over from a running process with the same build. */
+  tookOver = false
   /** Block currently being processed; undo entries are recorded when it is above the unit's finalized block. */
   currentBlock = 0n
   private base: Kysely<any>
@@ -134,6 +138,7 @@ export class Store<S extends Schema = Schema> {
   private leaseMs: number
   private maxCacheRows: number
   private log: (msg: string) => void
+  private onLeaseLost?: () => void
   private _reader?: Kysely<Database<S>>
   // unit of work
   private cache = new Map<string, Map<string, AnyRow | null>>()
@@ -173,6 +178,7 @@ export class Store<S extends Schema = Schema> {
     this.maxCacheRows = opts.maxCacheRows ?? 250_000
     this.keyFilterAfterMisses = opts.keyFilterAfterMisses ?? 1000
     this.log = opts.log ?? (() => {})
+    this.onLeaseLost = opts.onLeaseLost
     for (const [name, def] of Object.entries(schema)) {
       this.pkCols[name] = def.primaryKey
       this.kinds[name] = Object.fromEntries(Object.entries(def.columns).map(([c, col]) => [c, col.kind]))
@@ -209,23 +215,22 @@ export class Store<S extends Schema = Schema> {
           await q.insertInto('_meta').values({ key: 'format', value: FORMAT }).execute()
         } else if (fmt !== FORMAT) throw new Error(`unsupported database format ${fmt} (expected ${FORMAT}); use a new database`)
 
-        // Claim an instance: reuse this build's tables if no live process holds them (restart /
-        // rollback), else take a fresh set (another process with the same build is still running).
+        // Claim an instance: reuse this build's tables (restart / rollback). If a process with the same
+        // build still holds them (an overlapping deploy), take them over: the newer process wins, and the
+        // older one's next write fails the lease check, so it stops instead of replaying into new tables.
         const rows = await q.selectFrom('_builds').select(['id', 'heartbeat_at']).where('hash', '=', opts.buildHash).execute()
         const free = rows.filter((r) => now - Number(r.heartbeat_at) > leaseMs)
-        let id: string
-        if (free.length > 0) {
+        const candidates = free.length > 0 ? free : rows
+        let id = opts.buildHash
+        if (candidates.length > 0) {
           // Prefer the most advanced one (sum of chain cursors as a rough measure).
           const score = async (bid: string) => (await q.selectFrom('_meta').select('value').where('key', 'like', `cursor:${bid}:%`).execute()).reduce((a, r) => a + BigInt(r.value), 0n)
-          const scores = await Promise.all(free.map((r) => score(r.id)))
-          id = free[scores.indexOf(scores.reduce((a, b) => (b > a ? b : a)))]!.id
-        } else {
-          const taken = new Set(rows.map((r) => r.id))
-          id = opts.buildHash
-          for (let n = 1; taken.has(id); n++) id = `${opts.buildHash}r${n}`
+          const scores = await Promise.all(candidates.map((r) => score(r.id)))
+          id = candidates[scores.indexOf(scores.reduce((a, b) => (b > a ? b : a)))]!.id
         }
         store = new Store(base, pg ? 'postgres' : 'sqlite', schema, id, opts)
         store.startedAt = now
+        store.tookOver = free.length === 0 && rows.length > 0
         const tables = JSON.stringify(Object.keys(schema))
         await q
           .insertInto('_builds')
@@ -295,6 +300,7 @@ export class Store<S extends Schema = Schema> {
       if (r.numUpdatedRows === 0n && !this.leaseLost) {
         this.leaseLost = true
         this.log(`lost the lease on instance ${this.id}: another process took over its tables`)
+        this.onLeaseLost?.()
       }
       this._liveBuild = (await this.k.selectFrom('_meta').select('value').where('key', '=', 'live_build').executeTakeFirst())?.value
     } catch (e) {

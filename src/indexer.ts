@@ -516,6 +516,24 @@ class ChainSync {
 
   // ---------------------------------------------------------------- lifecycle
 
+  private preflighted = false
+  /**
+   * Check the RPCs before the store is opened, so a bad RPC config fails before this process takes over
+   * the tables of a running process with the same build. Relative starts need the store; those chains
+   * are checked in prepare() instead.
+   */
+  async preflightEarly() {
+    if (!this.placements.some((p) => p.relativeStart)) await this.preflight()
+  }
+  private async preflight() {
+    const minStart = this.placements.reduce((m, p) => (p.startBlock < m ? p.startBlock : m), MAX_BLOCK)
+    const staticAddrs = [...new Set(this.placements.flatMap((p) => [...p.address, ...(p.factory?.addresses ?? [])]))]
+    const urls = Array.isArray(this.cfg.rpc) ? this.cfg.rpc : [this.cfg.rpc]
+    // Endpoints that are down or reject requests (dead key, inactive app) are left out of this run.
+    this.rpc.useUrls(await preflight({ urls, chainId: this.id, startBlock: minStart, addresses: staticAddrs, log: (m) => this.log(m) }))
+    this.preflighted = true
+  }
+
   /** Resolve relative starts, preflight the RPCs, load sources and the cursor; run setup on a fresh instance. */
   async prepare() {
     if (this.placements.some((p) => p.relativeStart)) {
@@ -529,14 +547,10 @@ class ChainSync {
         p.startBlock = BigInt(resolved)
       }
     }
-    const minStart = this.placements.reduce((m, p) => (p.startBlock < m ? p.startBlock : m), MAX_BLOCK)
-    const staticAddrs = [...new Set(this.placements.flatMap((p) => [...p.address, ...(p.factory?.addresses ?? [])]))]
-    const urls = Array.isArray(this.cfg.rpc) ? this.cfg.rpc : [this.cfg.rpc]
-    // Endpoints that are down or reject requests (dead key, inactive app) are left out of this run.
-    this.rpc.useUrls(await preflight({ urls, chainId: this.id, startBlock: minStart, addresses: staticAddrs, log: (m) => this.log(m) }))
+    if (!this.preflighted) await this.preflight()
     await this.reloadSources()
     const stored = await this.store.cursor(this.id)
-    this.setupBlock = minStart - 1n
+    this.setupBlock = this.placements.reduce((m, p) => (p.startBlock < m ? p.startBlock : m), MAX_BLOCK) - 1n
     this.cursor = stored ?? this.setupBlock
     if (this.store.getCachedTo(this.id) === undefined) await this.store.setCachedTo(this.id, this.cursor)
     // Finality first, so number-pinned setup reads at finalized heights are cached (reindex replays them offline).
@@ -625,6 +639,7 @@ class ChainSync {
   private fatal(e: Error) {
     // A shutdown cuts outages short; that's not a failure.
     if (this.phase === 'failed' || this.stopped) return
+    if (e instanceof LeaseLostError) return void this.ix.fail(e)
     this.lastError = e.message
     this.phase = 'failed'
     this.log(`fatal: ${e.message}`)
@@ -1535,6 +1550,8 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
   private server?: ReturnType<typeof Bun.serve>
   private settle!: { resolve: () => void; reject: (e: Error) => void }
   private failing?: Promise<void>
+  /** Another process with this build took over the tables; this one stopped. */
+  private yielded = false
   /**
    * Settles when indexing ends: resolves after stop() or close() (also needed after a stopAtBlock run),
    * rejects with the error that made the indexer fail. start() resolves once the indexer is live, so errors after that (every RPC
@@ -1614,6 +1631,7 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
       await this.run()
     } catch (e) {
       await this.fail(e as Error)
+      if (e instanceof LeaseLostError) return
       throw e
     }
   }
@@ -1626,6 +1644,7 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
    */
   async fail(e: Error) {
     if (this.failing) return this.failing
+    if (e instanceof LeaseLostError) return this.yieldLease(e)
     this.phase = 'failed'
     this.lastError = e.message
     this.stopped = true
@@ -1644,12 +1663,29 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
     return this.failing
   }
 
+  /**
+   * A newer process with the same build took over this instance's tables (an overlapping deploy).
+   * Stop without failing: `done` and start() resolve, so the process can exit 0 and a restart-on-failure
+   * policy doesn't bring it back to take the tables back.
+   */
+  private yieldLease(e: Error) {
+    this.log(`${e.message}; stopping and leaving the tables to it`)
+    this.phase = 'stopped'
+    this.stopped = true
+    this.yielded = true
+    for (const c of Object.values(this.chains)) c.stop()
+    // release() only stops the heartbeat here: the lease row belongs to the other process now.
+    this.failing = (this._store?.release() ?? Promise.resolve()).catch(() => {}).then(() => this.settle.resolve())
+    return this.failing
+  }
+
   private async run() {
     this._buildId ??= this.fingerprint().slice(2, 12)
-    this._store ??= await Store.open(this.cfg.database, this.cfg.schema, { buildHash: this._buildId, pgSchema: this.cfg.databaseSchema, leaseMs: this.cfg.leaseMs, maxCacheRows: this.cfg.maxCacheRows, keyFilterAfterMisses: this.cfg.keyFilterAfterMisses, pool: this.cfg.pool, log: this.log })
+    if (!this._store) await Promise.all(Object.values(this.chains).filter((c) => c.hasContracts).map((c) => c.preflightEarly()))
+    this._store ??= await Store.open(this.cfg.database, this.cfg.schema, { buildHash: this._buildId, pgSchema: this.cfg.databaseSchema, leaseMs: this.cfg.leaseMs, maxCacheRows: this.cfg.maxCacheRows, keyFilterAfterMisses: this.cfg.keyFilterAfterMisses, pool: this.cfg.pool, log: this.log, onLeaseLost: () => void this.fail(new LeaseLostError(`instance ${this._store?.id} was taken over by another process`)) })
     this.log(`database: ${describeDatabase(this.cfg.database, this.cfg.databaseSchema)}`)
     const prevLive = this.store.liveBuild
-    const inst = this.store.id !== this.buildId ? ` as instance ${this.store.id} (another process holds ${this.buildId})` : ''
+    const inst = this.store.tookOver ? ` (took over instance ${this.store.id} from an older process with this build)` : this.store.id !== this.buildId ? ` as instance ${this.store.id}` : ''
     this.log(`build ${this.buildId}${inst}${prevLive && prevLive !== this.store.id ? `; live instance ${prevLive} keeps serving until this one catches up` : ''}`)
     const chains = Object.values(this.chains).filter((c) => c.hasContracts)
     if (chains.length === 0) throw new Error('no contracts configured')
@@ -1732,7 +1768,7 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
       instance: this._store?.id ?? null,
       liveBuild: this._store?.liveBuild ?? null,
       phase: this.phase,
-      ready: live && this.phase !== 'failed' && Object.values(chains).every((c) => c.ready),
+      ready: live && this.phase !== 'failed' && !this.yielded && Object.values(chains).every((c) => c.ready),
       lastError: this.lastError ?? null,
       chains,
     }
