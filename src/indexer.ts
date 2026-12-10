@@ -1620,6 +1620,8 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
   private cfg: IndexerConfig<S, C, Ch>
   private handlers = new Map<string, Handler<any, any, any>[]>()
   private prefetchers = new Map<string, Prefetch<any, any, any>[]>()
+  private indexing?: Promise<void>
+  private indexesBuilt = false
   private _buildId?: string
   private phase: Phase = 'starting'
   private lastError?: string
@@ -1840,11 +1842,7 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
   private async goLive() {
     if (this.superseded || this.published) return
     const prev = this.store.liveBuild
-    if (prev !== this.store.id) {
-      const t0 = Date.now()
-      // Under the lock: CREATE INDEX blocks writes to its table, so other chains' commits wait rather than deadlock.
-      if (await this.lock.run(() => this.store.ensureIndexes())) this.log(`built indexes for instance ${this.store.id} in ${((Date.now() - t0) / 1000).toFixed(1)}s`)
-    }
+    if (prev !== this.store.id && !(await this.indexesReady())) return
     if (!(await this.store.publish())) {
       this.superseded = true
       return this.log(`not taking the views: newer instance ${this.store.liveBuild} is live`)
@@ -1855,6 +1853,44 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
     if (prev === this.store.id) return
     const dropped = await this.store.pruneBuilds(this.cfg.keepBuilds ?? 1)
     this.log(`instance ${this.store.id} is live${prev ? ` (replaced ${prev})` : ''}${dropped.length ? `; dropped old builds ${dropped.join(', ')}` : ''}`)
+  }
+
+  /**
+   * Whether this instance's secondary indexes exist; if not, start building them. On Postgres they
+   * are built concurrently in the background while the chains keep following the head, and the
+   * views are published once they're done (an index build on millions of rows can take many
+   * minutes). SQLite builds them right away, under the lock: CREATE INDEX blocks writes to its table.
+   */
+  private async indexesReady(): Promise<boolean> {
+    if (this.store.dialect !== 'postgres') {
+      const t0 = Date.now()
+      if (await this.lock.run(() => this.store.ensureIndexes())) this.log(`built indexes for instance ${this.store.id} in ${((Date.now() - t0) / 1000).toFixed(1)}s`)
+      return true
+    }
+    if (this.indexesBuilt) return true
+    if (!this.indexing) {
+      const t0 = Date.now()
+      this.log(`building indexes for instance ${this.store.id} before going live; following the head meanwhile`)
+      this.indexing = this.store.ensureIndexes(this.log).then(
+        () => {
+          this.indexesBuilt = true
+          this.log(`built indexes for instance ${this.store.id} in ${((Date.now() - t0) / 1000).toFixed(1)}s`)
+          if (!this.stopped) void this.chainLive()
+        },
+        (e) => {
+          // Retried on the next head (or by chainLive's retry when no more heads come).
+          this.indexing = undefined
+          if (this.stopped) return
+          this.lastError = (e as Error).message
+          this.log(`building indexes failed: ${(e as Error).message}; retrying on the next head`)
+          throw e
+        },
+      )
+    }
+    // Every chain stopped (stopAtBlock): no head will come, so wait here and start() returns live.
+    if (this.phase === 'stopped') await this.indexing
+    else await Promise.race([this.indexing, Bun.sleep(0)])
+    return this.indexesBuilt
   }
 
   private liveCacheRows() {

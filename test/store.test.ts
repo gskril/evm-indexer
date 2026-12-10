@@ -284,6 +284,25 @@ test('secondary indexes exist only once an instance goes live', async () => {
   await s.close()
 })
 
+test.skipIf(!PG)('a live instance replaces an older plain btree even when its hash index is shared', async () => {
+  const sch = { token: table({ id: t.int().primaryKey(), chainId: t.int().notNull(), name: t.text() }, { indexes: [['chainId', 'name'], ['name']] }) }
+  const d = db()
+  const opts = { buildHash: 'b1', pgSchema: d.pgSchema, log: () => {} }
+  let s = await Store.open(d.database, sch, opts)
+  await s.ensureIndexes()
+  expect(await s.publish()).toBe(true)
+  const phys = s.phys('token')
+  await s.close()
+  const pg = new SQL(PG!)
+  await pg.unsafe(`CREATE INDEX "${phys}_name" ON "${d.pgSchema}"."${phys}" ("name")`) // as an older version made it
+  s = await Store.open(d.database, sch, opts) // live: indexes are checked at open
+  await s.close()
+  const names = (await pg.unsafe(`SELECT indexname FROM pg_indexes WHERE schemaname = '${d.pgSchema}' AND tablename = '${phys}'`)).map((r: any) => r.indexname)
+  await pg.close()
+  expect(names).not.toContain(`${phys}_name`)
+  expect(names).toContain(`${phys}_name_hash`)
+})
+
 test('indexed text, hex and json columns accept values too big for a Postgres btree', async () => {
   const tokens = {
     token: table(
