@@ -142,8 +142,15 @@ export type IndexerConfig<S extends Schema = Schema, C = Record<string, Contract
   /** Row cache size before the least recently used rows are dropped. Default 250k rows. */
   maxCacheRows?: number
   /**
+   * Row cache size once this instance is live (maxCacheRows applies again during reindex()).
+   * Following the head touches few rows, so a large backfill cache would mostly hold memory.
+   * Default: the smaller of maxCacheRows and 250k.
+   */
+  liveCacheRows?: number
+  /**
    * Tables to load whole into the row cache at startup, if they fit under maxCacheRows, so backfill
    * reads them from memory instead of one query per row. Size maxCacheRows and memory to match.
+   * Skipped when the instance is already live.
    */
   preload?: (keyof S & string)[]
   /** Row-cache misses on a table without a key filter before one is built by a full key scan (tables empty at startup get one right away). Default 1000. */
@@ -1723,7 +1730,8 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
     if (opening) {
       const dropped = await this.store.pruneStale(this.cfg.keepBuilds ?? 1)
       if (dropped.length) this.log(`dropped stale instances ${dropped.join(', ')}`)
-      if (this.cfg.preload?.length) await this.store.preload(this.cfg.preload)
+      // A live instance keeps serving while it catches up: don't hold up the restart with a preload.
+      if (this.cfg.preload?.length && this.store.liveBuild !== this.store.id) await this.store.preload(this.cfg.preload)
     }
     const chains = Object.values(this.chains).filter((c) => c.hasContracts)
     if (chains.length === 0) throw new Error('no contracts configured')
@@ -1788,15 +1796,22 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
       return this.log(`not taking the views: newer instance ${this.store.liveBuild} is live`)
     }
     this.published = true
+    const before = this.store.setMaxCacheRows(this.liveCacheRows())
+    if (before > this.liveCacheRows()) this.log(`row cache limit ${before} -> ${this.liveCacheRows()} rows (live)`)
     if (prev === this.store.id) return
     const dropped = await this.store.pruneBuilds(this.cfg.keepBuilds ?? 1)
     this.log(`instance ${this.store.id} is live${prev ? ` (replaced ${prev})` : ''}${dropped.length ? `; dropped old builds ${dropped.join(', ')}` : ''}`)
+  }
+
+  private liveCacheRows() {
+    return this.cfg.liveCacheRows ?? Math.min(this.cfg.maxCacheRows ?? 250_000, 250_000)
   }
 
   /** Rebuild this instance's tables from the raw-log cache (no RPC). Call after start(). */
   async reindex() {
     const busy = Object.values(this.chains).filter((c) => c.hasContracts && c.phase !== 'stopped')
     if (busy.length) throw new Error(`reindex() needs every chain stopped (stop() first, or stopAtBlock); still running: ${busy.map((c) => c.name).join(', ')}`)
+    this.store.setMaxCacheRows(this.cfg.maxCacheRows ?? 250_000) // a rebuild is a backfill
     await this.lock.run(() => this.store.truncate())
     for (const c of Object.values(this.chains).filter((c) => c.hasContracts)) await c.reindexReplay()
   }

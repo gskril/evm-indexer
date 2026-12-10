@@ -534,6 +534,12 @@ export class Store<S extends Schema = Schema> {
     this.cacheRows = 0
     this.complete.clear()
   }
+  /** Change the row cache limit. The cache is trimmed to fit after the next commit (when every cached row is clean). */
+  setMaxCacheRows(n: number) {
+    const prev = this.maxCacheRows
+    this.maxCacheRows = n
+    return prev
+  }
   /**
    * Drop the least recently used rows until the cache is at 3/4 of maxCacheRows. Clearing it all
    * would also drop the hot rows (popular parents, resolvers) and each would cost a query again.
