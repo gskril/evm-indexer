@@ -1769,8 +1769,8 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
     const prev = this.store.liveBuild
     if (prev !== this.store.id) {
       const t0 = Date.now()
-      await this.store.ensureIndexes()
-      this.log(`built indexes for instance ${this.store.id} in ${((Date.now() - t0) / 1000).toFixed(1)}s`)
+      // Under the lock: CREATE INDEX blocks writes to its table, so other chains' commits wait rather than deadlock.
+      if (await this.lock.run(() => this.store.ensureIndexes())) this.log(`built indexes for instance ${this.store.id} in ${((Date.now() - t0) / 1000).toFixed(1)}s`)
     }
     if (!(await this.store.publish())) {
       this.superseded = true

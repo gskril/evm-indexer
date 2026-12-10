@@ -300,13 +300,14 @@ export class Store<S extends Schema = Schema> {
     this.indexesBuilt = false
   }
 
-  /** Build the schema's secondary indexes if missing. Called before this instance goes live. */
+  /** Build the schema's secondary indexes if missing (true if it built them). Called before this instance goes live. */
   async ensureIndexes() {
-    if (this.indexesBuilt) return
+    if (this.indexesBuilt) return false
     await this.k.transaction().execute(async (raw) => {
       await this.createIndexes(raw as unknown as Transaction<any>)
     })
     this.indexesBuilt = true
+    return true
   }
 
   private async createIndexes(raw: Transaction<any>) {
