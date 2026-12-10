@@ -539,6 +539,10 @@ export class Store<S extends Schema = Schema> {
    * would also drop the hot rows (popular parents, resolvers) and each would cost a query again.
    * Only called right after a commit, so every cached row is clean.
    */
+  /** Change the row cache limit. The cache is trimmed to fit after the next commit (when every cached row is clean). */
+  setMaxCacheRows(n: number) {
+    this.maxCacheRows = n
+  }
   private trimCache() {
     this.stats.evictions++
     const target = Math.floor(this.maxCacheRows * 0.75)
