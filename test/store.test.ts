@@ -295,7 +295,8 @@ test.skipIf(!PG)('a live instance replaces an older plain btree even when its ha
   await s.close()
   const pg = new SQL(PG!)
   await pg.unsafe(`CREATE INDEX "${phys}_name" ON "${d.pgSchema}"."${phys}" ("name")`) // as an older version made it
-  s = await Store.open(d.database, sch, opts) // live: indexes are checked at open
+  s = await Store.open(d.database, sch, opts) // live: indexes are reconciled after open
+  await s.reconciled
   await s.close()
   const names = (await pg.unsafe(`SELECT indexname FROM pg_indexes WHERE schemaname = '${d.pgSchema}' AND tablename = '${phys}'`)).map((r: any) => r.indexname)
   await pg.close()
@@ -320,7 +321,8 @@ test.skipIf(!PG)('a short column gets a btree, replacing its hash index on a liv
   expect(await defs(s)).toEqual([`${phys}_label_hash hash`, `${phys}_owner_hash hash`])
   await s.close()
   const after = { name: table({ id: t.hex().primaryKey(), owner: t.hex().short(), label: t.text() }, { indexes: [['owner'], ['label']] }) }
-  s = await Store.open(d.database, after, opts) // the live instance reconciles its indexes at open
+  s = await Store.open(d.database, after, opts) // the live instance reconciles its indexes after open
+  await s.reconciled
   expect(await defs(s)).toEqual([`${phys}_label_hash hash`, `${phys}_owner btree`])
   await s.close()
 })
