@@ -217,6 +217,8 @@ export type IndexerStatus = {
 
 /** After a dense eth_getLogs response, later requests are sized for about this many logs. */
 const TARGET_LOGS_PER_REQUEST = 10_000
+/** How often a replay from the log cache logs its progress. */
+const REPLAY_PROGRESS_MS = 30_000
 
 type RawLog = {
   address: string
@@ -1457,15 +1459,27 @@ class ChainSync {
     if (X <= this.cursor) return
 
     let b = this.cursor
+    const from = b
+    this.log(`replaying cached logs from block ${from + 1n} to ${X}`)
+    let replayed = 0
+    let lastLog = Date.now()
     while (b < X && !this.stopped) {
       const next = await this.store.nthLogBlock(this.id, b, X, 5000)
       let end = next !== undefined ? next - 1n : X
       if (end <= b) end = next! // one block with > 5000 logs
       const logs = (await this.store.logsBetween(this.id, b, end)).map(rowToLog)
       await this.applyRange(end, logs, [], { cache: false })
+      replayed += logs.length
       b = end
+      // A long replay is otherwise silent for many minutes; log progress like the backfill does.
+      if (Date.now() - lastLog > REPLAY_PROGRESS_MS && b < X) {
+        lastLog = Date.now()
+        const secs = (Date.now() - t0) / 1000
+        const pct = ((Number(b - from) / Number(X - from)) * 100).toFixed(1)
+        this.log(`replay ${pct}% block ${b} (${X - b} left) logs=${replayed} (${Math.round(replayed / Math.max(secs, 1))}/s) ${secs.toFixed(1)}s`)
+      }
     }
-    this.log(`replayed from cache to block ${X} in ${((Date.now() - t0) / 1000).toFixed(1)}s (${this.totalRequests() - rpc0} rpc requests for uncached spans)`)
+    this.log(`replayed from cache to block ${X} in ${((Date.now() - t0) / 1000).toFixed(1)}s (${replayed} logs, ${this.totalRequests() - rpc0} rpc requests for uncached spans)`)
   }
 
   /** Fetch into the cache every span in [filter.from, X] the coverage table doesn't vouch for. */
