@@ -1880,6 +1880,9 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
         (e) => {
           // Retried on the next head (or by chainLive's retry when no more heads come).
           this.indexing = undefined
+          if (this.stopped) return
+          this.lastError = (e as Error).message
+          this.log(`building indexes failed: ${(e as Error).message}; retrying on the next head`)
           throw e
         },
       )

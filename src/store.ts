@@ -134,6 +134,9 @@ export class Store<S extends Schema = Schema> {
   private unitChain?: { chainId: number; finalized: bigint }
   private cachedTo = new Map<number, bigint>()
   private _liveBuild?: string
+  private closed = false
+  /** The index a concurrent build is creating right now (cancelled by close()). */
+  private building?: string
   /** Whether this instance's secondary indexes exist (see dropSecondaryIndexes). */
   private indexesBuilt = false
   private startedAt = Date.now()
@@ -315,12 +318,18 @@ export class Store<S extends Schema = Schema> {
         await this.createIndexes(raw as unknown as Transaction<any>)
       })
     } else {
-      for (const ix of this.indexSpecs()) {
+      for (const ix of uniqueIndexes(this.indexSpecs())) {
+        if (this.closed) throw new Error('store closed while building indexes')
         const state = (await sql<{ valid: boolean }>`SELECT i.indisvalid AS valid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace ns ON ns.oid = c.relnamespace WHERE ns.nspname = ${this.pgSchema} AND c.relname = ${ix.name}`.execute(this.base)).rows[0]
         if (state?.valid) continue
         if (state) await sql`DROP INDEX CONCURRENTLY IF EXISTS ${sql.id(this.pgSchema, ix.name)}`.execute(this.base)
         const t0 = Date.now()
-        await sql`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${sql.id(ix.name)} ON ${sql.id(this.pgSchema, ix.table)} ${ix.hash ? sql`USING hash ` : sql``}(${sql.join(ix.cols.map((c) => sql.ref(c)))})`.execute(this.base)
+        this.building = ix.name
+        try {
+          await sql`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${sql.id(ix.name)} ON ${sql.id(this.pgSchema, ix.table)} ${ix.hash ? sql`USING hash ` : sql``}(${sql.join(ix.cols.map((c) => sql.ref(c)))})`.execute(this.base)
+        } finally {
+          this.building = undefined
+        }
         log?.(`built index ${ix.name} in ${((Date.now() - t0) / 1000).toFixed(1)}s`)
       }
     }
@@ -355,14 +364,15 @@ export class Store<S extends Schema = Schema> {
       }
     }
     // Overlapping indexes share a name: build each once.
-    return out.filter((ix, i) => out.findIndex((o) => o.name === ix.name) === i)
+    return out
   }
 
   private async createIndexes(raw: Transaction<any>) {
     const pg = this.dialect === 'postgres'
-    for (const ix of this.indexSpecs()) {
-      // Tables created by older versions have a btree under the plain name: replace it.
-      if (ix.replaces) await sql`DROP INDEX IF EXISTS ${pg ? sql.id(this.pgSchema, ix.replaces) : sql.id(ix.replaces)}`.execute(raw)
+    const specs = this.indexSpecs()
+    // Tables created by older versions have a btree under the plain name: replace it.
+    for (const old of new Set(specs.flatMap((ix) => (ix.replaces ? [ix.replaces] : [])))) await sql`DROP INDEX IF EXISTS ${pg ? sql.id(this.pgSchema, old) : sql.id(old)}`.execute(raw)
+    for (const ix of uniqueIndexes(specs)) {
       await sql`CREATE INDEX IF NOT EXISTS ${sql.id(ix.name)} ON ${pg ? sql.id(this.pgSchema, ix.table) : sql.id(ix.table)} ${ix.hash ? sql`USING hash ` : sql``}(${sql.join(ix.cols.map((c) => sql.ref(c)))})`.execute(raw)
     }
   }
@@ -388,6 +398,12 @@ export class Store<S extends Schema = Schema> {
     await this.k.updateTable('_builds').set({ heartbeat_at: 0 }).where('id', '=', this.id).where('owner', '=', this.owner).execute().catch(() => {})
   }
   async close() {
+    this.closed = true
+    // An index build can run for many minutes, and closing the pool waits for it: cancel it (it's
+    // rebuilt next time; the invalid index it leaves is dropped then).
+    if (this.building && this.dialect === 'postgres') {
+      await sql`SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND datname = current_database() AND query LIKE ${`CREATE INDEX CONCURRENTLY IF NOT EXISTS "${this.building}"%`}`.execute(this.base).catch(() => {})
+    }
     await this.release()
     await this.base.destroy()
   }
@@ -1279,6 +1295,8 @@ const hasNul = (v: unknown): boolean =>
 /** Primary keys read per query when building a key filter. */
 const KEY_SCAN_PAGE = 20_000
 const PREFETCH_BATCH = 1000
+/** Indexes that overlap share a name: build each once. */
+const uniqueIndexes = <T extends { name: string }>(specs: T[]) => specs.filter((ix, i) => specs.findIndex((o) => o.name === ix.name) === i)
 
 async function createShared(q: Transaction<Internal>, pg: boolean) {
   const s = q.schema
