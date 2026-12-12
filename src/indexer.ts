@@ -547,7 +547,7 @@ class ChainSync {
     const urls = Array.isArray(this.cfg.rpc) ? this.cfg.rpc : [this.cfg.rpc]
     // Endpoints that are down or reject requests (dead key, inactive app) are left out of this run.
     const outageMs = this.cfg.rpcOutageMs ?? 300_000
-    this.rpc.useUrls(await preflight({ urls, chainId: this.id, startBlock: minStart, addresses: staticAddrs, log: (m) => this.log(m), outageMs }))
+    this.rpc.useUrls(await preflight({ urls, chainId: this.id, startBlock: minStart, addresses: staticAddrs, log: (m) => this.log(m), outageMs, shouldStop: () => this.stopped }))
     this.preflighted = true
   }
 
@@ -1777,7 +1777,13 @@ export class Indexer<S extends Schema = Schema, C = Record<string, ContractConfi
 
   private async run() {
     this._buildId ??= this.fingerprint().slice(2, 12)
-    if (!this._store) await Promise.all(Object.values(this.chains).filter((c) => c.hasContracts).map((c) => c.preflightEarly()))
+    if (!this._store) {
+      // Preflight can wait out an RPC outage; a stop() meanwhile ends the run before the store opens.
+      await Promise.all(Object.values(this.chains).filter((c) => c.hasContracts).map((c) => c.preflightEarly())).catch((e) => {
+        if (!this.stopped) throw e
+      })
+      if (this.stopped) return
+    }
     const opening = !this._store
     this._store ??= await Store.open(this.cfg.database, this.cfg.schema, { buildHash: this._buildId, pgSchema: this.cfg.databaseSchema, leaseMs: this.cfg.leaseMs, maxCacheRows: this.cfg.maxCacheRows, keyFilterAfterMisses: this.cfg.keyFilterAfterMisses, pool: this.cfg.pool, log: this.log, onLeaseLost: () => void this.fail(new LeaseLostError(`instance ${this._store?.id} was taken over by another process`)) })
     this.log(`database: ${describeDatabase(this.cfg.database, this.cfg.databaseSchema)}`)

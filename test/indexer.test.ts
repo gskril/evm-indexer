@@ -6,6 +6,7 @@ import { join } from 'node:path'
 
 import { createIndexer, createReader, generateTypes, PreflightError, readSnapshot, readSyncStatus, RpcUnavailableError, t, table } from '../src/index.ts'
 import { COUNTER, COUNTER2, counterAbi, INC, MockChain, type MockLog, registryAbi } from './mock-chain.ts'
+import { isTransient } from '../src/preflight.ts'
 
 const A = '0x00000000000000000000000000000000000000a1'
 const B = '0x00000000000000000000000000000000000000b2'
@@ -256,6 +257,33 @@ test('every endpoint temporarily down at boot: preflight retries until it comes 
   expect(at(ix)).toBe(10n)
   expect(logs.some((m) => m.includes('retrying preflight'))).toBe(true)
 }, 30_000)
+
+test('stop() while preflight waits out an RPC outage ends start() quietly', async () => {
+  const c = chain(10, every3)
+  const down = Bun.serve({ port: 0, fetch: () => new Response('bad gateway', { status: 502 }) })
+  const logs: string[] = []
+  try {
+    const ix = indexer(c, { rpc: [`http://127.0.0.1:${down.port}/`], rpcOutageMs: 60_000, log: (m: string) => logs.push(m) })
+    const started = ix.start().then(() => 'resolved', (e) => e)
+    await until(() => logs.some((m) => m.includes('retrying preflight')), 20_000)
+    const t0 = Date.now()
+    await ix.stop()
+    expect(await started).toBe('resolved')
+    expect(Date.now() - t0).toBeLessThan(5_000)
+  } finally {
+    down.stop(true)
+  }
+}, 40_000)
+
+test('preflight retries only errors that can clear up', () => {
+  expect(isTransient('HTTP 502 from RPC: <html>')).toBe(true)
+  expect(isTransient('Unable to connect. Is the computer able to access the url?')).toBe(true)
+  expect(isTransient('Your app has exceeded its compute units per second capacity (code 429)')).toBe(true)
+  expect(isTransient('internal error (code -32603)')).toBe(true)
+  expect(isTransient('HTTP 404 from RPC: not found')).toBe(false)
+  expect(isTransient('pruned history unavailable (code 4444)')).toBe(false)
+  expect(isTransient('endpoint rejected the request (HTTP 401, code -32600): App is inactive')).toBe(false)
+})
 
 test('an endpoint that fails partway through preflight is skipped, not called "not an archive node"', async () => {
   const c = chain(10, every3)
