@@ -245,6 +245,18 @@ test('every endpoint dead at boot fails fast with a readable PreflightError', as
   }
 })
 
+test('every endpoint temporarily down at boot: preflight retries until it comes back', async () => {
+  const c = chain(10, every3)
+  c.finalizedLag = 0
+  c.rpcDown = true
+  setTimeout(() => (c.rpcDown = false), 8_000)
+  const logs: string[] = []
+  const ix = indexer(c, { stopAtBlock: 10, rpcOutageMs: 10_000, log: (m: string) => logs.push(m) })
+  await ix.start()
+  expect(at(ix)).toBe(10n)
+  expect(logs.some((m) => m.includes('retrying preflight'))).toBe(true)
+}, 30_000)
+
 test('an endpoint that fails partway through preflight is skipped, not called "not an archive node"', async () => {
   const c = chain(10, every3)
   c.finalizedLag = 0
@@ -663,7 +675,7 @@ test('a same-build process with broken RPCs fails before taking over the running
   const ix1 = indexer(c, db)
   await ix1.start()
   await until(() => ix1.status().ready)
-  const ix2 = indexer(c, { ...db, rpc: 'http://127.0.0.1:1' }) // e.g. a redeploy with a bad RPC_URL
+  const ix2 = indexer(c, { ...db, rpc: 'http://127.0.0.1:1', rpcOutageMs: 1_000 }) // e.g. a redeploy with a bad RPC_URL
   expect(ix2.buildId).toBe(ix1.buildId)
   await expect(ix2.start()).rejects.toThrow()
   c.mine([{ who: A, amount: 1n }])

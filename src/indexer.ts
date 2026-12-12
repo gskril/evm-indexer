@@ -546,7 +546,8 @@ class ChainSync {
     const staticAddrs = [...new Set(this.placements.flatMap((p) => [...p.address, ...(p.factory?.addresses ?? [])]))]
     const urls = Array.isArray(this.cfg.rpc) ? this.cfg.rpc : [this.cfg.rpc]
     // Endpoints that are down or reject requests (dead key, inactive app) are left out of this run.
-    this.rpc.useUrls(await preflight({ urls, chainId: this.id, startBlock: minStart, addresses: staticAddrs, log: (m) => this.log(m) }))
+    const outageMs = this.cfg.rpcOutageMs ?? 300_000
+    this.rpc.useUrls(await preflight({ urls, chainId: this.id, startBlock: minStart, addresses: staticAddrs, log: (m) => this.log(m), outageMs }))
     this.preflighted = true
   }
 

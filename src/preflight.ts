@@ -18,6 +18,10 @@
  * skipped with a warning, and the indexer runs on the others. A reachable endpoint that fails a
  * check (wrong chain, pruned) is an error: it would serve wrong data. If no endpoint is usable,
  * preflight throws a PreflightError. Returns the endpoints that passed.
+ *
+ * When every endpoint is only temporarily down (HTTP 5xx/429, network errors, timeouts), preflight
+ * retries with backoff for up to `outageMs` before throwing, so a restarting process waits out a
+ * provider outage instead of exiting at once (and burning through a host's restart limit).
  */
 import { HttpRpc, RpcError, RpcTransportError, RpcUnavailableError, hex, redact } from './rpc.ts'
 
@@ -32,24 +36,51 @@ export async function preflight(opts: {
   startBlock: bigint
   addresses: string[]
   log: (msg: string) => void
+  /** How long to keep retrying while every endpoint is temporarily down. Default 0 (no retry). */
+  outageMs?: number
 }): Promise<string[]> {
-  const ok: string[] = []
-  const unusable: string[] = []
-  for (const url of opts.urls) {
-    try {
-      await check(url, opts)
-      ok.push(url)
-    } catch (e) {
-      // Only "can't reach it / it rejects us" skips an endpoint; anything else is a real failure.
-      if (!(e instanceof RpcTransportError)) throw e
-      // An exhausted retry already names the endpoint; keep just its error.
-      const msg = `${redact(url)}: ${e instanceof RpcUnavailableError ? e.errors.map((x) => x.message).join('; ') : (e as Error).message}`
-      unusable.push(msg)
-      opts.log(`warning: skipping rpc ${msg}`)
+  const t0 = Date.now()
+  // First retry after outageMs/10 (at most 15s), doubling up to 60s.
+  let delay = Math.min(15_000, (opts.outageMs ?? 0) / 10)
+  for (;;) {
+    const ok: string[] = []
+    const unusable: string[] = []
+    let transient = true
+    for (const url of opts.urls) {
+      try {
+        await check(url, opts)
+        ok.push(url)
+      } catch (e) {
+        // Only "can't reach it / it rejects us" skips an endpoint; anything else is a real failure.
+        if (!(e instanceof RpcTransportError)) throw e
+        // An exhausted retry already names the endpoint; keep just its error.
+        const errs = e instanceof RpcUnavailableError ? e.errors.map((x) => x.message) : [e.message]
+        if (!errs.every(isTransient)) transient = false
+        const msg = `${redact(url)}: ${errs.join('; ')}`
+        unusable.push(msg)
+        opts.log(`warning: skipping rpc ${msg}`)
+      }
     }
+    if (ok.length > 0) return ok
+    const err = `no usable RPC endpoint for chain ${opts.chainId}: ${unusable.join('; ')}`
+    const left = (opts.outageMs ?? 0) - (Date.now() - t0)
+    if (!transient || left <= 0) throw new PreflightError(err)
+    const wait = Math.min(delay, left)
+    opts.log(`every RPC endpoint is temporarily down; retrying preflight in ${Math.round(wait / 1000)}s (gives up in ${Math.round(left / 1000)}s)`)
+    await new Promise((r) => setTimeout(r, wait))
+    delay = Math.min(delay * 2, 60_000)
   }
-  if (ok.length === 0) throw new PreflightError(`no usable RPC endpoint for chain ${opts.chainId}: ${unusable.join('; ')}`)
-  return ok
+}
+
+/**
+ * An endpoint error that may clear up on its own: a non-JSON HTTP 5xx/429 or a network failure or
+ * timeout. Provider rejections (bad key, inactive app), JSON-RPC errors (pruned history) and other
+ * HTTP 4xx won't, so they fail preflight right away.
+ */
+function isTransient(message: string) {
+  if (message.startsWith('endpoint rejected the request') || /\(code -?\d+\)$/.test(message)) return false
+  const http = /^HTTP (\d{3}) /.exec(message)
+  return !http || http[1] === '429' || http[1]!.startsWith('5')
 }
 
 async function check(url: string, opts: { chainId: number; startBlock: bigint; addresses: string[]; log: (msg: string) => void }) {
