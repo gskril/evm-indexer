@@ -6,6 +6,7 @@ import { join } from 'node:path'
 
 import { createIndexer, createReader, generateTypes, PreflightError, readSnapshot, readSyncStatus, RpcUnavailableError, t, table } from '../src/index.ts'
 import { COUNTER, COUNTER2, counterAbi, INC, MockChain, type MockLog, registryAbi } from './mock-chain.ts'
+import { isTransient } from '../src/preflight.ts'
 
 const A = '0x00000000000000000000000000000000000000a1'
 const B = '0x00000000000000000000000000000000000000b2'
@@ -243,6 +244,45 @@ test('every endpoint dead at boot fails fast with a readable PreflightError', as
   } finally {
     dead.stop()
   }
+})
+
+test('every endpoint temporarily down at boot: preflight retries until it comes back', async () => {
+  const c = chain(10, every3)
+  c.finalizedLag = 0
+  c.rpcDown = true
+  setTimeout(() => (c.rpcDown = false), 8_000)
+  const logs: string[] = []
+  const ix = indexer(c, { stopAtBlock: 10, rpcOutageMs: 10_000, log: (m: string) => logs.push(m) })
+  await ix.start()
+  expect(at(ix)).toBe(10n)
+  expect(logs.some((m) => m.includes('retrying preflight'))).toBe(true)
+}, 30_000)
+
+test('stop() while preflight waits out an RPC outage ends start() quietly', async () => {
+  const c = chain(10, every3)
+  const down = Bun.serve({ port: 0, fetch: () => new Response('bad gateway', { status: 502 }) })
+  const logs: string[] = []
+  try {
+    const ix = indexer(c, { rpc: [`http://127.0.0.1:${down.port}/`], rpcOutageMs: 60_000, log: (m: string) => logs.push(m) })
+    const started = ix.start().then(() => 'resolved', (e) => e)
+    await until(() => logs.some((m) => m.includes('retrying preflight')), 20_000)
+    const t0 = Date.now()
+    await ix.stop()
+    expect(await started).toBe('resolved')
+    expect(Date.now() - t0).toBeLessThan(5_000)
+  } finally {
+    down.stop(true)
+  }
+}, 40_000)
+
+test('preflight retries only errors that can clear up', () => {
+  expect(isTransient('HTTP 502 from RPC: <html>')).toBe(true)
+  expect(isTransient('Unable to connect. Is the computer able to access the url?')).toBe(true)
+  expect(isTransient('Your app has exceeded its compute units per second capacity (code 429)')).toBe(true)
+  expect(isTransient('internal error (code -32603)')).toBe(true)
+  expect(isTransient('HTTP 404 from RPC: not found')).toBe(false)
+  expect(isTransient('pruned history unavailable (code 4444)')).toBe(false)
+  expect(isTransient('endpoint rejected the request (HTTP 401, code -32600): App is inactive')).toBe(false)
 })
 
 test('an endpoint that fails partway through preflight is skipped, not called "not an archive node"', async () => {
@@ -663,7 +703,7 @@ test('a same-build process with broken RPCs fails before taking over the running
   const ix1 = indexer(c, db)
   await ix1.start()
   await until(() => ix1.status().ready)
-  const ix2 = indexer(c, { ...db, rpc: 'http://127.0.0.1:1' }) // e.g. a redeploy with a bad RPC_URL
+  const ix2 = indexer(c, { ...db, rpc: 'http://127.0.0.1:1', rpcOutageMs: 1_000 }) // e.g. a redeploy with a bad RPC_URL
   expect(ix2.buildId).toBe(ix1.buildId)
   await expect(ix2.start()).rejects.toThrow()
   c.mine([{ who: A, amount: 1n }])
