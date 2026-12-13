@@ -1,8 +1,6 @@
 import { afterAll, afterEach, expect, test } from 'bun:test'
 import { SQL } from 'bun'
-import { mkdtempSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { temporaryDatabases } from './temp-db.ts'
 
 import { createIndexer, createReader, generateTypes, preflight, PreflightError, readSnapshot, readSyncStatus, RpcUnavailableError, t, table } from '../src/index.ts'
 import { COUNTER, COUNTER2, counterAbi, INC, MockChain, type MockLog, registryAbi } from './mock-chain.ts'
@@ -22,7 +20,7 @@ afterAll(async () => {
   for (const s of schemas) await sql.unsafe(`DROP SCHEMA IF EXISTS "${s}" CASCADE`)
   await sql.close()
 })
-const tmpFile = () => join(mkdtempSync(join(tmpdir(), 'evmidx-')), 'idx.db')
+const tmpFile = temporaryDatabases()
 /** A database that can be shared by several indexers (a file, or a Postgres schema). */
 const sharedDb = () => {
   if (!PG) return { database: tmpFile() }
