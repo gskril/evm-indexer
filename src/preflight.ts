@@ -24,6 +24,8 @@ import { HttpRpc, RpcError, RpcTransportError, RpcUnavailableError, hex, redact 
 export class PreflightError extends Error {}
 
 type Tx = { hash: string; from: string; nonce: string; type?: string }
+type Log = { logIndex: string }
+type Receipt = { transactionHash: string; blockNumber: string; logs: Log[] }
 type Block = { number: string; hash: string; transactions: Tx[] }
 
 export async function preflight(opts: {
@@ -92,18 +94,23 @@ async function check(url: string, opts: { chainId: number; startBlock: bigint; a
   // History (logs) check.
   const receipt = await findReceiptWithLogs(rpc, block, name)
   if (receipt) {
-    let logs: any[]
+    const blockNumber = hex(BigInt(receipt.blockNumber))
+    const txHash = receipt.transactionHash.toLowerCase()
+    let logs: (Log & { transactionHash: string })[]
     try {
-      logs = await rpc.request('eth_getLogs', [{ fromBlock: hex(receipt.blockNumber), toBlock: hex(receipt.blockNumber) }])
+      logs = await rpc.request<typeof logs>('eth_getLogs', [{ fromBlock: blockNumber, toBlock: blockNumber }])
     } catch (e) {
       if (e instanceof RpcTransportError) throw e
       throw new PreflightError(`${name}: historical logs unavailable at block ${receipt.blockNumber}: ${(e as Error).message}`)
     }
-    const found = logs.some((l) => l.transactionHash === receipt.txHash)
-    if (!found) {
+    const missing = new Set(receipt.logs.map((l) => BigInt(l.logIndex)))
+    for (const l of logs) {
+      if (l.transactionHash.toLowerCase() === txHash) missing.delete(BigInt(l.logIndex))
+    }
+    if (missing.size) {
       throw new PreflightError(
-        `${name}: eth_getLogs returned ${logs.length} logs for block ${receipt.blockNumber} but missed tx ${receipt.txHash} ` +
-          `which has ${receipt.logCount} logs in its receipt (pruned log history?)`,
+        `${name}: eth_getLogs for block ${BigInt(receipt.blockNumber)} is missing ${missing.size} of ${receipt.logs.length} logs ` +
+          `for tx ${receipt.transactionHash} (pruned log history?)`,
       )
     }
   } else {
@@ -138,6 +145,9 @@ async function findBlockWithTx(rpc: HttpRpc, from: bigint, name: string) {
   throw new PreflightError(`${name}: could not find any transaction near block ${from} to verify archive state`)
 }
 
+const RECEIPT_LIMIT = 20
+const RECEIPT_BLOCKS = 5
+
 /**
  * A receipt with logs near `block`, to check that eth_getLogs still serves that history.
  * User txs first (L2 system/deposit txs usually have no logs); looks a few blocks ahead
@@ -145,15 +155,22 @@ async function findBlockWithTx(rpc: HttpRpc, from: bigint, name: string) {
  */
 async function findReceiptWithLogs(rpc: HttpRpc, block: Block, name: string) {
   let blk: Block | null = block
-  for (let i = 0; i < 5 && blk; i++) {
-    const user = blk.transactions.filter((t) => t.type === undefined || USER_TX_TYPES.has(t.type))
-    const txs = [...user, ...blk.transactions.filter((t) => !user.includes(t))].slice(0, 20)
-    const receipts = await rpc.batch<any>(txs.map((t) => ({ method: 'eth_getTransactionReceipt', params: [t.hash] })))
+  for (let i = 0; i < RECEIPT_BLOCKS && blk; i++) {
+    const txs: Tx[] = []
+    const system: Tx[] = []
+    for (const tx of blk.transactions) {
+      if (tx.type === undefined || USER_TX_TYPES.has(tx.type)) txs.push(tx)
+      else if (system.length < RECEIPT_LIMIT) system.push(tx)
+      if (txs.length === RECEIPT_LIMIT) break
+    }
+    txs.push(...system.slice(0, RECEIPT_LIMIT - txs.length))
+    const receipts = await rpc.batch<Receipt | null>(txs.map((t) => ({ method: 'eth_getTransactionReceipt', params: [t.hash] })))
     for (let j = 0; j < receipts.length; j++) {
       const r = receipts[j]
       if (r instanceof RpcError || r === null) throw new PreflightError(`${name}: receipt for ${txs[j]!.hash} unavailable (pruned history?)`)
-      if (r.logs.length > 0) return { txHash: r.transactionHash, blockNumber: BigInt(r.blockNumber), logCount: r.logs.length }
+      if (r.logs.length > 0) return r
     }
+    if (i + 1 === RECEIPT_BLOCKS) break
     const next: Block | null = await rpc.request<Block | null>('eth_getBlockByNumber', [hex(BigInt(blk.number) + 1n), true]).catch((e) => {
       if (e instanceof RpcTransportError) throw e
       return null

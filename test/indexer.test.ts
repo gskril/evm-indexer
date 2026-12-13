@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { createIndexer, createReader, generateTypes, PreflightError, readSnapshot, readSyncStatus, RpcUnavailableError, t, table } from '../src/index.ts'
+import { createIndexer, createReader, generateTypes, preflight, PreflightError, readSnapshot, readSyncStatus, RpcUnavailableError, t, table } from '../src/index.ts'
 import { COUNTER, COUNTER2, counterAbi, INC, MockChain, type MockLog, registryAbi } from './mock-chain.ts'
 
 const A = '0x00000000000000000000000000000000000000a1'
@@ -293,6 +293,31 @@ test('every RPC down for rpcOutageMs while live is fatal and rejects done', asyn
   expect(e.message).toContain('all RPC endpoints failing')
   expect(ix.status().phase).toBe('failed')
 }, 30_000)
+
+test('preflight rejects partial log history even when the transaction is present twice', async () => {
+  const c = chain(10, every3)
+  const handle = c.handle.bind(c)
+  c.handle = (method, params) => {
+    const result = handle(method, params)
+    if (method === 'eth_getTransactionReceipt') result.logs.push({ logIndex: '0x1' })
+    if (method === 'eth_getLogs' && !params[0].address) return [result[0], result[0]]
+    return result
+  }
+  await expect(indexer(c, { stopAtBlock: 10 }).start()).rejects.toThrow('missing 1 of 2 logs')
+})
+
+test('preflight stops after checking five blocks without receipt logs', async () => {
+  const c = chain(10)
+  const handle = c.handle.bind(c)
+  c.handle = (method, params) => {
+    const result = handle(method, params)
+    if (method === 'eth_getTransactionReceipt') result.logs = []
+    return result
+  }
+  await preflight({ urls: [c.url], chainId: c.chainId, startBlock: 0n, addresses: [], log: () => {} })
+  expect(c.calls.eth_getTransactionReceipt).toBe(5)
+  expect(c.calls.eth_getBlockByNumber).toBe(14) // initial batch of ten, then four lookaheads
+})
 
 test('preflight skips L2 system txs whose nonce never increments (Arbitrum 0x6a)', async () => {
   const c = chain(10, every3)
