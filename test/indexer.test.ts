@@ -1,6 +1,6 @@
 import { afterAll, afterEach, expect, test } from 'bun:test'
 import { SQL } from 'bun'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -933,8 +933,6 @@ test('generateTypes emits a standalone Kysely DB interface', () => {
   expect(src).toContain('    data: unknown | null')
   expect(src).toContain('export interface DB {')
   expect(src).toContain('export class IndexerPlugin')
-  const file = join(mkdtempSync(join(tmpdir(), 'evmidx-types-')), 'db.ts')
-  writeFileSync(file, src)
 })
 
 // ---------------------------------------------------------------- review regressions
