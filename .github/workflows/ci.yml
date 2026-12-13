@@ -19,6 +19,14 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun run build
+      - name: Typecheck standalone output from the built package
+        run: |
+          bun -e "
+            import { generateTypes } from './dist/index.js'
+            import { schema } from './examples/multichain/schema.ts'
+            await Bun.write('dist/generated.ts', generateTypes(schema))
+          "
+          bunx tsc --noEmit --strict --skipLibCheck --target ES2022 --module NodeNext dist/generated.ts
       - run: bun test
       - run: bun test
         env: { TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres }

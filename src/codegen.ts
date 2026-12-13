@@ -11,7 +11,8 @@ const TS_TYPE: Record<ColumnKind, string> = { text: 'string', hex: '`0x${string}
 const ident = (s: string) => (/^[A-Za-z_$][\w$]*$/.test(s) ? s : JSON.stringify(s))
 
 export function generateTypes(schema: Schema): string {
-  const plugin = readFileSync(new URL('./plugin.ts', import.meta.url), 'utf8')
+  // Both src/ and dist/ ship in the package. Inline the TypeScript source from either entry point.
+  const plugin = readFileSync(new URL('../src/plugin.ts', import.meta.url), 'utf8')
     .replace(/^import type [^\n]+\n/m, '')
     .replace(/^\/\*\*[\s\S]*?\*\/\n/, '') // file header comment
   const columns: Record<string, Record<string, ColumnKind>> = {}
