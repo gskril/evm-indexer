@@ -1265,6 +1265,17 @@ test("history: 'full' applies a child's earlier events in chain order during bac
   expect(await childSet(ix, c)).toEqual([RA, RC, RD, RE])
 })
 
+test("history: 'full' delivers each sibling's history at its own link in the same block", async () => {
+  const c = chain(20, logsAt({ 2: [inc(RA, 2n)], 3: [inc(RB, 3n)], 4: [inc(RA, 4n)] }))
+  const order: bigint[] = []
+  const ix = registryIndexer(c, {}, 'full', order)
+  await ix.start()
+  c.mine([link(ROOT, RB), inc(ROOT, 10n), link(ROOT, RA), link(ROOT, RC)])
+  await until(() => at(ix) === BigInt(c.head()))
+  expect(order).toEqual([3n, 10n, 2n, 4n])
+  expect(await childSet(ix, c)).toEqual([RA, RB, RC])
+})
+
 test("history: 'full' after a restart: a child linked past the old cursor gets its earlier events once, right after the link", async () => {
   const m = logsAt({ 1: [inc(RA, 1n)], 2: [inc(RC, 2n)], 3: [link(ROOT, RA)], 4: [inc(RC, 4n)], 10: [link(RA, RC)], 11: [inc(RC, 11n)], 14: [link(RC, RD)] })
   const c = chain(16, (i) => [...m(i), ...(i === 7 ? [inc(RD, 7n)] : [])])
