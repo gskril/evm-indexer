@@ -1,8 +1,6 @@
 import { afterAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
-import { mkdtempSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { temporaryDatabases } from './temp-db.ts'
 
 import { t, table } from '../src/index.ts'
 import { Store } from '../src/store.ts'
@@ -16,8 +14,9 @@ afterAll(async () => {
   for (const s of schemas) await sql.unsafe(`DROP SCHEMA IF EXISTS "${s}" CASCADE`)
   await sql.close()
 })
+const tmpFile = temporaryDatabases()
 function db() {
-  if (!PG) return { database: join(mkdtempSync(join(tmpdir(), 'evmidx-store-')), 's.db'), pgSchema: undefined }
+  if (!PG) return { database: tmpFile(), pgSchema: undefined }
   const pgSchema = `st_${process.pid}_${schemas.length}_${Date.now() % 1e6}`
   schemas.push(pgSchema)
   return { database: PG, pgSchema }
