@@ -255,6 +255,17 @@ type RawLog = {
   at?: Pos
   lateFor?: string
 }
+function groupBy<T, K>(items: T[], keyOf: (item: T) => K) {
+  const groups = new Map<K, T[]>()
+  for (const item of items) {
+    const key = keyOf(item)
+    const group = groups.get(key)
+    if (group) group.push(item)
+    else groups.set(key, [item])
+  }
+  return groups
+}
+
 /** A log's position: block, then log index. */
 type Pos = readonly [bigint, number]
 const cmpPos = (a: Pos, b: Pos) => (a[0] === b[0] ? a[1] - b[1] : a[0] < b[0] ? -1 : 1)
@@ -821,6 +832,8 @@ class ChainSync {
    * range's logs plus late logs; applyRange orders them.
    */
   private async resolveChildren(logs: RawLog[], from: bigint, to: bigint, fetched: { addresses: string[]; topics: string[] }, byHash?: `0x${string}`): Promise<RawLog[]> {
+    // With only static sources, the original filter stays complete. applyRange sorts the logs.
+    if (this.factories.size === 0) return logs
     // Each request covers its address × topic product; a pair is covered if any request had both.
     const requests = [{ a: new Set(fetched.addresses), t: new Set(fetched.topics) }]
     const covered = (a: string, t: string) => requests.some((r) => r.a.has(a) && r.t.has(t))
@@ -842,13 +855,7 @@ class ChainSync {
         for (const k of fresh) k.done = true
         await this.fetchHistory(fresh.filter((k) => k.covFrom < from), from - 1n, addLate)
         if (kids.length) {
-          const byAddress = new Map<string, RawLog[]>()
-          for (const l of all) {
-            const a = l.address.toLowerCase()
-            const list = byAddress.get(a)
-            if (list) list.push(l)
-            else byAddress.set(a, [l])
-          }
+          const byAddress = groupBy(all, (l) => l.address.toLowerCase())
           for (const k of kids) {
             const topics = this.lateTopics(k)
             for (const l of byAddress.get(k.address) ?? []) if (cmpPos(posOf(l), k.at) < 0 && topics.has(l.topics[0]!)) addLate(k, l)
@@ -880,11 +887,10 @@ class ChainSync {
    * coverage for it (the logs reach the shared cache with the unit that applies them).
    */
   private async fetchHistory(kids: LateChild[], upTo: bigint, add: (k: LateChild, l: RawLog) => void) {
-    const groups = new Map<bigint, LateChild[]>()
-    for (const k of kids) groups.set(k.covFrom, [...(groups.get(k.covFrom) ?? []), k])
-    for (const [lo, group] of groups) {
+    for (const [lo, group] of groupBy(kids, (k) => k.covFrom)) {
       const topicsOf = new Map(group.map((k) => [k, this.lateTopics(k)]))
-      const addresses = [...new Set(group.map((k) => k.address))]
+      const byAddress = groupBy(group, (k) => k.address)
+      const addresses = [...byAddress.keys()]
       const topics = [...new Set(group.flatMap((k) => [...topicsOf.get(k)!]))]
       if (topics.length === 0) continue
       const logs = await this.getLogs(lo, upTo, addresses, topics)
@@ -895,7 +901,11 @@ class ChainSync {
         const canonical = new Map(unfinal.map((n, i) => [n, hs[i] instanceof RpcError ? undefined : (hs[i] as RawHeader | null)?.hash]))
         if (logs.some((l) => canonical.has(l.blockNumber) && canonical.get(l.blockNumber) !== l.blockHash)) throw new RpcError(`child history at ${lo}-${upTo} changed while fetching (reorg in flight?)`, -1, 'eth_getLogs')
       }
-      for (const l of logs) for (const k of group) if (l.address.toLowerCase() === k.address && topicsOf.get(k)!.has(l.topics[0]!)) add(k, l)
+      for (const l of logs) {
+        for (const k of byAddress.get(l.address.toLowerCase()) ?? []) {
+          if (topicsOf.get(k)!.has(l.topics[0]!)) add(k, l)
+        }
+      }
       const filters: Filter[] = group.flatMap((k) => [...topicsOf.get(k)!].map((t) => ({ key: `${k.address}:${t}`, address: k.address, topic: t, from: lo, to: MAX_BLOCK })))
       this.lateCoverage.push({ filters, from: lo, to: upTo, block: upTo + 1n })
     }
@@ -1030,8 +1040,8 @@ class ChainSync {
           await s.commit()
           this.metrics.commitMs += performance.now() - tc
           this.cursor = to
-          this.newChildren = this.newChildren.filter((c) => !children.includes(c))
-          this.lateCoverage = this.lateCoverage.filter((c) => !lateCov.includes(c))
+          this.newChildren = this.newChildren.filter((c) => c.block > to)
+          this.lateCoverage = this.lateCoverage.filter((c) => c.block > to)
         } catch (e) {
           s.rollback()
           throw e
