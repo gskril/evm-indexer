@@ -115,7 +115,7 @@ export class MockChain {
         const sys = this.blocks.find((x) => keccak256(toHex(`sys${x.hash}`)) === params[0])
         if (sys) return { transactionHash: params[0], blockNumber: toHex(sys.number), logs: [] }
         const b = this.blocks.find((x) => keccak256(toHex(`tx${x.hash}`)) === params[0])
-        return b ? { transactionHash: params[0], blockNumber: toHex(b.number), logs: [{}] } : null
+        return b ? { transactionHash: params[0], blockNumber: toHex(b.number), logs: [{ logIndex: '0x0' }] } : null
       }
       case 'eth_getLogs': {
         const f = params[0]
@@ -129,7 +129,7 @@ export class MockChain {
         } else bs = this.blocks.slice(Number(f.fromBlock), Number(f.toBlock) + 1)
         const logs = bs.flatMap((b) => this.rawLogs(b))
         // Preflight asks for unfiltered logs of a block; return a stub so the tx is found.
-        if (!addrs) return bs.map((b) => ({ transactionHash: keccak256(toHex(`tx${b.hash}`)) }))
+        if (!addrs) return bs.map((b) => ({ logIndex: '0x0', transactionHash: keccak256(toHex(`tx${b.hash}`)) }))
         const from = Number(f.fromBlock)
         if (!f.blockHash && Number(f.toBlock) - from + 1 > this.maxRange) {
           throw { code: -32602, message: `eth_getLogs is limited to a ${this.maxRange} block range` }
