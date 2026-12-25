@@ -268,7 +268,7 @@ export class Store<S extends Schema = Schema> {
         for (const r of await q.selectFrom('_meta').select(['key', 'value']).where('key', 'like', `cached_to:${id}:%`).execute()) {
           store.cachedTo.set(Number(r.key.split(':')[2]), BigInt(r.value))
         }
-        store._liveBuild = (await q.selectFrom('_meta').select('value').where('key', '=', 'live_build').executeTakeFirst())?.value
+        store._liveBuild = live
       })
     } catch (e) {
       await base.destroy()
@@ -397,7 +397,6 @@ export class Store<S extends Schema = Schema> {
         for (const c of unbounded) out.push({ name: nameOf(`${table}_${c}_hash`), table, cols: [c], hash: true })
       }
     }
-    // Overlapping indexes share a name: build each once.
     return out
   }
 
@@ -982,8 +981,8 @@ export class Store<S extends Schema = Schema> {
    * Revert this instance's writes for `chainId` in blocks > `block` (newest first),
    * drop its unfinalized data for that chain past `block`, and set its cursor to
    * `block`. Shared caches only hold finalized data, so they are untouched.
+   * `sync` is recorded with the new cursor, for readers.
    */
-  /** Revert this chain's writes above `block`. `sync` is recorded with the new cursor, for readers. */
   async revertTo(chainId: number, block: bigint, sync?: SyncInfo): Promise<number> {
     const n = Number(block)
     let count = 0
