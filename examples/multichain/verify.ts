@@ -6,7 +6,7 @@
  */
 import { decodeFunctionResult, encodeFunctionData } from 'viem'
 
-import { createReader } from '../../src/index.ts'
+import { createReader, readSyncStatus } from '../../src/index.ts'
 import { HttpRpc, RpcError, hex } from '../../src/rpc.ts'
 import { factoryAbi, votesAbi } from './index.ts'
 import { schema } from './schema.ts'
@@ -18,12 +18,8 @@ const nets: Record<number, [string, string]> = { 1: ['mainnet', 'eth-mainnet'], 
 const tokens: Record<number, `0x${string}`> = { 1: '0xC18360217D8F7Ab5e7c516566761Ea12Ce7F9D72', 42161: '0x912CE59144191C1204E64559FE8253a0e49E6548', 10: '0x4200000000000000000000000000000000000042', 324: '0x5A7d6b2F92C77FAD6CCaBd7EE0624E64907Eaf3E' }
 const FACTORY = '0x33128a8fC17869897dcE68Ed026d694621f6FDfD'
 
-// Cursors live in the internal _meta table: cursor:<instance>:<chainId>, instance = live_build.
-const { sql } = await import('kysely')
-const meta = sql.table(env.DATABASE_SCHEMA ? `${env.DATABASE_SCHEMA}._meta` : '_meta')
-const live = (await sql<{ value: string }>`SELECT value FROM ${meta} WHERE key = 'live_build'`.execute(db)).rows[0]?.value
-if (!live) throw new Error('no live build in this database')
-const cursorOf = async (chainId: number) => BigInt((await sql<{ value: string }>`SELECT value FROM ${meta} WHERE key = ${`cursor:${live}:${chainId}`}`.execute(db)).rows[0]!.value)
+if (!(await readSyncStatus(db)).liveBuild) throw new Error('no live build in this database')
+const cursorOf = async (chainId: number) => (await readSyncStatus(db)).chains.find((c) => c.chainId === chainId)!.block
 
 let bad = 0, checked = 0
 const summary: Record<string, unknown> = {}
