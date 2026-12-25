@@ -5,7 +5,7 @@
 import { Database } from 'bun:sqlite'
 import { SQL } from 'bun'
 import {
-  type CompiledQuery,
+  CompiledQuery,
   type DatabaseConnection,
   type Dialect,
   type Driver,
@@ -109,13 +109,13 @@ class BunSqliteDriver implements Driver {
     // IMMEDIATE takes the write lock up front, so two processes never deadlock upgrading. A read-only
     // transaction (e.g. an API reading the views) starts DEFERRED: a WAL snapshot, without the lock.
     const sql = settings.accessMode === 'read only' ? 'BEGIN DEFERRED' : 'BEGIN IMMEDIATE'
-    await c.executeQuery({ sql, parameters: [], query: undefined as never, queryId: undefined as never })
+    await c.executeQuery(CompiledQuery.raw(sql))
   }
   async commitTransaction(c: DatabaseConnection) {
-    await c.executeQuery({ sql: 'COMMIT', parameters: [], query: undefined as never, queryId: undefined as never })
+    await c.executeQuery(CompiledQuery.raw('COMMIT'))
   }
   async rollbackTransaction(c: DatabaseConnection) {
-    if ((c as BunSqliteConnection).db.inTransaction) await c.executeQuery({ sql: 'ROLLBACK', parameters: [], query: undefined as never, queryId: undefined as never })
+    if ((c as BunSqliteConnection).db.inTransaction) await c.executeQuery(CompiledQuery.raw('ROLLBACK'))
   }
   async releaseConnection() {
     const r = this.release

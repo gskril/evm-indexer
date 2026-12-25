@@ -179,5 +179,3 @@ async function findReceiptWithLogs(rpc: HttpRpc, block: Block, name: string) {
   }
   return undefined
 }
-
-export { redact }

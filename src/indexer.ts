@@ -33,7 +33,7 @@ import {
 
 import { bloomMayMatch } from './bloom.ts'
 import { Mutex, isPostgresUrl, type PgPoolOptions } from './dialects.ts'
-import { preflight, redact } from './preflight.ts'
+import { preflight } from './preflight.ts'
 import { type HeadProbe, HeadWatcher, HttpRpc, type RawHeader, RpcError, RpcTransportError, RpcUnavailableError, hex, sleep } from './rpc.ts'
 import type { Database, Key, Schema } from './schema.ts'
 import { type Db, LeaseLostError, type LogRow, Store } from './store.ts'
@@ -2008,7 +2008,6 @@ export function createIndexer<const S extends Schema, const Ch extends Record<st
 ) {
   return new Indexer<S, C, Ch>(config)
 }
-export { redact }
 
 /** Backend and location for the startup log, without credentials. */
 function describeDatabase(database: string, pgSchema = 'public') {
