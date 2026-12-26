@@ -27,6 +27,6 @@ jobs:
             await Bun.write('dist/generated.ts', generateTypes(schema))
           "
           bunx tsc --noEmit --strict --skipLibCheck --target ES2022 --module NodeNext dist/generated.ts
-      - run: bun test
-      - run: bun test
+      - run: bun test --parallel
+      - run: bun test --parallel
         env: { TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres }

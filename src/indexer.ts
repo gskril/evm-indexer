@@ -1396,6 +1396,8 @@ class ChainSync {
   private async handleHead(head: RawHeader) {
     for (let i = 0; i < 10; i++) {
       if ((await this.syncToHead(head)) !== 'reorg') {
+        // Stopped or taken over while this head was in flight: don't go back to live.
+        if (this.stopped) return
         if (this.stopAt !== undefined && this.cursor >= this.stopAt) {
           this.phase = 'stopped'
           this.watcher?.stop()
