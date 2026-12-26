@@ -2,7 +2,8 @@ import { expect, test } from 'bun:test'
 
 import { HttpRpc, RpcError, RpcUnavailableError, redact } from '../src/rpc.ts'
 
-test('failover to the next endpoint is logged with redacted urls', async () => {
+// Each test has its own servers and mostly waits out real retry backoff, so they run concurrently.
+test.concurrent('failover to the next endpoint is logged with redacted urls', async () => {
   const good = server()
   const logs: string[] = []
   const dead = 'http://127.0.0.1:1/v2/abcdefghijklmnop1234'
@@ -47,7 +48,7 @@ function server(handle: (r: any) => { status?: number; body: any } | undefined =
 }
 const inactive = (r: any) => ({ status: 401, body: { jsonrpc: '2.0', id: r?.id ?? null, error: { code: -32600, message: 'App is inactive. Please create a new app or contact support' } } })
 
-test('provider/account errors (inactive app) fail over to the next endpoint', async () => {
+test.concurrent('provider/account errors (inactive app) fail over to the next endpoint', async () => {
   const dead = server(inactive)
   const good = server()
   const logs: string[] = []
@@ -64,7 +65,7 @@ test('provider/account errors (inactive app) fail over to the next endpoint', as
   }
 })
 
-test('reverts are returned to the caller, not treated as endpoint failures', async () => {
+test.concurrent('reverts are returned to the caller, not treated as endpoint failures', async () => {
   const a = server((r) => ({ body: { jsonrpc: '2.0', id: r.id, error: { code: 3, message: 'execution reverted: not allowed', data: '0x' } } }))
   const b = server()
   const rpc = new HttpRpc({ urls: [a.url, b.url], retries: 2 })
@@ -80,7 +81,7 @@ test('reverts are returned to the caller, not treated as endpoint failures', asy
   }
 })
 
-test('every endpoint failing on a client that never worked fails fast with a readable error', async () => {
+test.concurrent('every endpoint failing on a client that never worked fails fast with a readable error', async () => {
   const dead = server(inactive)
   const rpc = new HttpRpc({ urls: [dead.url, 'http://127.0.0.1:1/'], retries: 1, outageMs: 60_000 })
   try {
@@ -96,7 +97,7 @@ test('every endpoint failing on a client that never worked fails fast with a rea
   }
 })
 
-test('an outage is ridden out up to outageMs, then RpcUnavailableError', async () => {
+test.concurrent('an outage is ridden out up to outageMs, then RpcUnavailableError', async () => {
   let down = false
   const s = server((r) => (down ? inactive(r) : undefined))
   const rpc = new HttpRpc({ urls: [s.url], retries: 1, outageMs: 3_000 })
@@ -122,7 +123,7 @@ test('an outage is ridden out up to outageMs, then RpcUnavailableError', async (
 
 const err = (code: number, message: string, status = 200) => (r: any) => ({ status, body: { jsonrpc: '2.0', id: r?.id ?? null, error: { code, message } } })
 
-test('request errors with endpoint-ish codes stay with the caller (range limits, too many results)', async () => {
+test.concurrent('request errors with endpoint-ish codes stay with the caller (range limits, too many results)', async () => {
   for (const handle of [err(-32600, 'eth_getLogs is limited to a 10,000 block range'), err(-32005, 'query returned more than 10000 results')]) {
     const a = server(handle)
     const b = server()
@@ -139,7 +140,7 @@ test('request errors with endpoint-ish codes stay with the caller (range limits,
   }
 })
 
-test('every endpoint is tried before giving up, even beyond the retry budget', async () => {
+test.concurrent('every endpoint is tried before giving up, even beyond the retry budget', async () => {
   const dead = [server(inactive), server(inactive), server(inactive)]
   const good = server()
   const rpc = new HttpRpc({ urls: [...dead.map((d) => d.url), good.url], retries: 1 })
@@ -150,7 +151,7 @@ test('every endpoint is tried before giving up, even beyond the retry budget', a
   }
 })
 
-test('a rate-limited endpoint fails over; rate limits everywhere count as an outage', async () => {
+test.concurrent('a rate-limited endpoint fails over; rate limits everywhere count as an outage', async () => {
   const limited = server(err(429, 'Your app has exceeded its compute units per second capacity', 429))
   const good = server()
   const rpc = new HttpRpc({ urls: [limited.url, good.url], retries: 1 })
@@ -166,7 +167,7 @@ test('a rate-limited endpoint fails over; rate limits everywhere count as an out
   }
 }, 20_000)
 
-test('a bare string error body keeps its message', async () => {
+test.concurrent('a bare string error body keeps its message', async () => {
   const s = server(() => ({ status: 401, body: { jsonrpc: '2.0', id: null, error: 'Unauthorized' } }))
   try {
     const e = await new HttpRpc({ urls: [s.url], retries: 0 }).request('eth_chainId', []).catch((x) => x)
@@ -176,7 +177,7 @@ test('a bare string error body keeps its message', async () => {
   }
 })
 
-test('stopWaiting() cuts a ridden-out outage short', async () => {
+test.concurrent('stopWaiting() cuts a ridden-out outage short', async () => {
   let down = false
   const s = server((r) => (down ? inactive(r) : undefined))
   const rpc = new HttpRpc({ urls: [s.url], retries: 1, outageMs: 60_000 })

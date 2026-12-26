@@ -1,90 +1,13 @@
-import { afterAll, afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
 import { SQL } from 'bun'
-import { temporaryDatabases } from './temp-db.ts'
 
-import { createIndexer, createReader, generateTypes, preflight, PreflightError, readSnapshot, readSyncStatus, RpcUnavailableError, t, table } from '../src/index.ts'
+import { createIndexer, createReader, generateTypes, preflight, PreflightError, readSnapshot, readSyncStatus, t, table } from '../src/index.ts'
 import { COUNTER, COUNTER2, counterAbi, INC, MockChain, type MockLog, registryAbi } from './mock-chain.ts'
+import { A, at, B, every3, harness, metrics, PG, schema, split, state, testDatabases, truth, until, viewState } from './harness.ts'
 
-const A = '0x00000000000000000000000000000000000000a1'
-const B = '0x00000000000000000000000000000000000000b2'
-const chains: MockChain[] = []
-const indexers: any[] = []
-afterEach(async () => { await Promise.all(indexers.splice(0).map((i) => i.close().catch(() => {}))); chains.splice(0).forEach((c) => c.stop()) })
-
-// TEST_DATABASE_URL=postgres://... runs every test against Postgres (one schema per database).
-const PG = process.env.TEST_DATABASE_URL
-const schemas: string[] = []
-afterAll(async () => {
-  if (!PG || schemas.length === 0) return
-  const sql = new SQL(PG)
-  for (const s of schemas) await sql.unsafe(`DROP SCHEMA IF EXISTS "${s}" CASCADE`)
-  await sql.close()
-})
-const tmpFile = temporaryDatabases()
-/** A database that can be shared by several indexers (a file, or a Postgres schema). */
-const sharedDb = () => {
-  if (!PG) return { database: tmpFile() }
-  const databaseSchema = `t_${process.pid}_${schemas.length}_${Date.now() % 1e6}`
-  schemas.push(databaseSchema)
-  return { database: PG, databaseSchema }
-}
-const freshDb = () => (PG ? sharedDb() : { database: ':memory:' })
-
-function chain(n: number, logsAt?: (i: number) => MockLog[], chainId?: number) {
-  const c = new MockChain(n, logsAt, chainId).start()
-  chains.push(c)
-  return c
-}
-
-const schema = {
-  totals: table({ who: t.hex().primaryKey(), total: t.bigint().notNull() }),
-  incs: table({ id: t.text().primaryKey(), who: t.hex().notNull(), amount: t.bigint().notNull(), block: t.bigint().notNull() }),
-}
-const CHAIN_KEYS = new Set(['maxBlockRange', 'rpc', 'rpcOutageMs', 'ws', 'pollingIntervalMs', 'stopAtBlock', 'finalityCheckIntervalMs', 'wsStaleAfterMs', 'statusLogIntervalMs', 'initialBlockRange', 'maxChunkLogs', 'maxResponseBytes', 'concurrency', 'tipDistance', 'finality', 'useBloom'])
-function split(opts: Record<string, any>) {
-  const chainOpts: Record<string, any> = {}
-  const rest: Record<string, any> = {}
-  for (const [k, v] of Object.entries(opts)) (CHAIN_KEYS.has(k) ? chainOpts : rest)[k] = v
-  return { chainOpts, rest }
-}
-
-function indexer(c: MockChain, opts: Record<string, any> = {}, onInc?: (amount: bigint) => unknown) {
-  const { chainOpts, rest } = split(opts)
-  const ix = createIndexer({
-    chains: { local: { id: c.chainId, rpc: c.url, tipDistance: 3, pollingIntervalMs: 30, ...chainOpts } },
-    ...freshDb(),
-    log: () => {},
-    schema,
-    contracts: { Counter: { abi: counterAbi, chain: 'local', address: COUNTER, startBlock: 0 } },
-    ...rest,
-  })
-  ix.on('Counter:Inc', async ({ event, db }) => {
-    await onInc?.(event.args.amount)
-    await db.insert('incs', { id: event.id, who: event.args.who, amount: event.args.amount, block: event.block.number })
-    await db.upsert('totals', { who: event.args.who, total: event.args.amount }, (r) => ({ total: r.total + event.args.amount }))
-  })
-  indexers.push(ix)
-  return ix
-}
-
-/** This instance's own tables, read through the typed Kysely builder. */
-const state = (ix: any) => read(ix.store.own)
-/** The public views (what an API would query). */
-const viewState = (ix: any) => read(ix.db)
-async function read(db: any) {
-  const rows = await db.selectFrom('totals').selectAll().execute()
-  const totals = new Map<string, bigint>(rows.map((r: any) => [r.who, r.total]))
-  const incs = Number((await db.selectFrom('incs').select((eb: any) => eb.fn.countAll().as('c')).executeTakeFirst()).c)
-  return { totals, incs }
-}
-const truth = (c: MockChain) => ({ totals: c.totals(), incs: c.blocks.reduce((n, b) => n + b.logs.filter((l) => (l.address ?? COUNTER) === COUNTER).length, 0) })
-async function until(cond: () => boolean, ms = 5000) {
-  const t0 = Date.now()
-  while (!cond()) { if (Date.now() - t0 > ms) throw new Error('timeout'); await Bun.sleep(10) }
-}
-const every3 = (i: number): MockLog[] => (i % 3 === 0 ? [{ who: i % 2 ? A : B, amount: BigInt(i) }] : [])
-const at = (ix: any) => ix.chain('local').cursor as bigint
-const metrics = (ix: any) => ix.chain('local').metrics
+const { sharedDb, freshDb } = testDatabases()
+const { chains, indexers, chain, indexer, close } = harness(freshDb)
+afterEach(close)
 
 test('backfill + tip matches chain', async () => {
   const c = chain(100, every3)
@@ -201,97 +124,6 @@ test('non-archive node is rejected before indexing', async () => {
   await expect(indexer(c).start()).rejects.toBeInstanceOf(PreflightError)
 })
 
-/** An RPC whose provider account is dead: every request gets Alchemy's "App is inactive". */
-function inactiveRpc() {
-  const s = Bun.serve({ port: 0, fetch: async (req) => {
-      const body: any = await req.json()
-      return Response.json({ jsonrpc: '2.0', id: Array.isArray(body) ? null : body.id, error: { code: -32600, message: 'App is inactive. Please create a new app' } }, { status: 401 })
-    },
-  })
-  return { url: `http://127.0.0.1:${s.port}/v2/abcdefghijklmnop1234`, stop: () => s.stop(true) }
-}
-
-test('a dead endpoint (inactive app) is skipped at boot when another one works', async () => {
-  const c = chain(10, every3)
-  c.finalizedLag = 0
-  const dead = inactiveRpc()
-  const logs: string[] = []
-  try {
-    const ix = indexer(c, { rpc: [dead.url, c.url], stopAtBlock: 10, log: (m: string) => logs.push(m) })
-    await ix.start()
-    expect(at(ix)).toBe(10n)
-    expect(logs.some((m) => m.includes('warning: skipping rpc') && m.includes('App is inactive') && !m.includes('abcdefghijklmnop1234'))).toBe(true)
-  } finally {
-    dead.stop()
-  }
-})
-
-test('every endpoint dead at boot fails fast with a readable PreflightError', async () => {
-  const c = chain(10)
-  const dead = inactiveRpc()
-  try {
-    const ix = indexer(c, { rpc: [dead.url] })
-    const t0 = Date.now()
-    const err = await ix.start().catch((e) => e)
-    expect(Date.now() - t0).toBeLessThan(10_000)
-    expect(err).toBeInstanceOf(PreflightError)
-    expect(err.message).toBe(`no usable RPC endpoint for chain ${c.chainId}: http://127.0.0.1:${new URL(dead.url).port}/v2/***: endpoint rejected the request (HTTP 401, code -32600): App is inactive. Please create a new app`)
-    // done reports the same failure.
-    expect(await ix.done.catch((e) => e)).toBe(err)
-  } finally {
-    dead.stop()
-  }
-})
-
-test('an endpoint that fails partway through preflight is skipped, not called "not an archive node"', async () => {
-  const c = chain(10, every3)
-  c.finalizedLag = 0
-  // Proxies to the mock chain but goes down for historical state lookups.
-  const flaky = Bun.serve({ port: 0, fetch: async (req) => {
-      const body: any = await req.json()
-      if (!Array.isArray(body) && body.method === 'eth_getTransactionCount') return new Response('bad gateway', { status: 502 })
-      return fetch(c.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
-    },
-  })
-  const logs: string[] = []
-  try {
-    const ix = indexer(c, { rpc: [`http://127.0.0.1:${flaky.port}/`, c.url], stopAtBlock: 10, log: (m: string) => logs.push(m) })
-    await ix.start()
-    expect(at(ix)).toBe(10n)
-    expect(logs.some((m) => m.includes('warning: skipping rpc') && m.includes('502'))).toBe(true)
-  } finally {
-    flaky.stop(true)
-  }
-}, 30_000)
-
-test('stop() during an RPC outage returns promptly and resolves done', async () => {
-  const c = chain(20, every3)
-  const ix = indexer(c, { ws: c.wsUrl, pollingIntervalMs: 60_000 })
-  await ix.start()
-  await until(() => ix.chain('local').headMode === 'ws')
-  // Heads keep arriving over the websocket while every HTTP request fails, so a head is stuck riding out the outage.
-  c.rpcDown = true
-  c.mine([{ who: A, amount: 5n }])
-  await Bun.sleep(1_500)
-  const t0 = Date.now()
-  await ix.stop()
-  expect(Date.now() - t0).toBeLessThan(20_000)
-  expect(await ix.done.then(() => 'resolved', () => 'rejected')).toBe('resolved')
-  c.rpcDown = false
-}, 40_000)
-
-test('every RPC down for rpcOutageMs while live is fatal and rejects done', async () => {
-  const c = chain(20, every3)
-  const ix = indexer(c, { rpcOutageMs: 1_000 })
-  await ix.start()
-  c.rpcDown = true
-  const e = await ix.done.then(() => undefined, (x) => x)
-  c.rpcDown = false
-  expect(e).toBeInstanceOf(RpcUnavailableError)
-  expect(e.message).toContain('all RPC endpoints failing')
-  expect(ix.status().phase).toBe('failed')
-}, 30_000)
-
 test('preflight rejects partial log history even when the transaction is present twice', async () => {
   const c = chain(10, every3)
   const handle = c.handle.bind(c)
@@ -333,31 +165,6 @@ test('handler failure leaves no partial state (atomic chunks)', async () => {
   expect((await state(ix)).incs).toBe(0)
   expect(await ix.store.cursor(c.chainId)).toBeUndefined()
 })
-
-test('a crash releases the lease, so a restart that exits without close() resumes the same tables', async () => {
-  const c = chain(60, every3)
-  c.finalizedLag = 0
-  const db = { ...sharedDb(), leaseMs: 60_000 } // a restart never waits this out
-  // Crash during backfill: start() rejects (the README's die() exits right here, without close()).
-  const first = indexer(c, { ...db, initialBlockRange: 10 }, (amount) => { if (amount === 33n) throw new Error('boom') })
-  await expect(first.start()).rejects.toThrow('boom')
-  expect(await first.store.cursor(c.chainId)).toBeGreaterThan(0n)
-
-  // Fatal error while live: done rejects.
-  const second = indexer(c, { ...db, rpcOutageMs: 1_000 })
-  await second.start()
-  await until(() => second.status().ready)
-  expect(second.store.id).toBe(first.store.id)
-  c.rpcDown = true
-  await expect(second.done).rejects.toBeInstanceOf(RpcUnavailableError)
-  c.rpcDown = false
-
-  const third = indexer(c, db)
-  await third.start()
-  await until(() => third.status().ready && at(third) === BigInt(c.head()))
-  expect(third.store.id).toBe(first.store.id)
-  expect(await state(third)).toEqual(truth(c))
-}, 30_000)
 
 test('a restarted run resumes from its saved cursor and says so', async () => {
   const c = chain(80, every3)
@@ -435,27 +242,6 @@ test('tiny row cache: reorgs that revert new and updated rows stay exact', async
   await until(() => at(ix) === BigInt(c.head()))
   expect(await state(ix)).toEqual(truth(c))
 })
-
-test('live status line every interval, and a warning when the head stalls', async () => {
-  const c = chain(20, every3)
-  const logs: string[] = []
-  const ix = indexer(c, { statusLogIntervalMs: 200, log: (m: string) => logs.push(m) })
-  await ix.start()
-  const mining = setInterval(() => c.mine([{ who: A, amount: 1n }]), 20)
-  // A line that saw blocks with logs applied.
-  const withLogs = () => logs.find((m) => / at block /.test(m) && /\+[1-9]\d* logs/.test(m))
-  await until(() => !!withLogs(), 3000)
-  clearInterval(mining)
-  expect(withLogs()).toMatch(/\[local\] (live|catchup) at block \d+ \(lag \d+, (ws|http)\) · last 200ms: \+\d+ blocks, \+\d+ logs, \+\d+ rpc, 0 reorgs/)
-  // No new blocks, and the RPC agrees: the chain is quiet, which is not a warning.
-  await until(() => logs.some((m) => m.endsWith('no new blocks on chain')), 3000)
-  expect(logs.some((m) => m.includes('warning'))).toBe(false)
-  // No new blocks and the RPC can't be reached: that is a warning.
-  c.rpcDown = true
-  await until(() => logs.some((m) => m.includes('warning: no new head') && m.includes('rpc head check failed')), 20_000)
-  c.rpcDown = false
-  await ix.close()
-}, 30_000)
 
 test('a quiet chain over websocket is not mistaken for a dead socket', async () => {
   const c = chain(20)
@@ -655,6 +441,10 @@ test('same build started while the old process still runs: the new process takes
   expect(ix2.store.id).toBe(ix1.store.id) // same tables, resumed from ix1's cursor
   await ix1.done // resolves rather than rejects, so the old process can exit 0
   expect(ix1.status().phase).toBe('stopped')
+  // A head still in flight at the takeover must not turn it back to live.
+  const head = c.handle('eth_getBlockByNumber', ['latest', false])
+  await (ix1 as any).chains.local.handleHead(head)
+  expect(ix1.status().phase).toBe('stopped')
 
   for (let i = 0; i < 5; i++) { c.mine([{ who: A, amount: 2n }]); await Bun.sleep(30) }
   await until(() => ix2.status().ready && at(ix2) === BigInt(c.head()))
@@ -677,21 +467,6 @@ test('a stale instance far behind does not win over the running, more advanced o
   await ix2.start()
   expect(ix2.store.id).toBe(ix1.store.id)
   await ix1.done
-})
-
-test('a same-build process with broken RPCs fails before taking over the running one', async () => {
-  const c = chain(20, every3)
-  c.finalizedLag = 5
-  const db = sharedDb()
-  const ix1 = indexer(c, db)
-  await ix1.start()
-  await until(() => ix1.status().ready)
-  const ix2 = indexer(c, { ...db, rpc: 'http://127.0.0.1:1' }) // e.g. a redeploy with a bad RPC_URL
-  expect(ix2.buildId).toBe(ix1.buildId)
-  await expect(ix2.start()).rejects.toThrow()
-  c.mine([{ who: A, amount: 1n }])
-  await until(() => at(ix1) === BigInt(c.head()))
-  expect(ix1.status()).toMatchObject({ phase: 'live', ready: true })
 })
 
 test('a reorg seen by one process only reverts its own tables; the shared cache holds finalized logs only', async () => {
