@@ -59,6 +59,8 @@ export function harness(freshDb: ReturnType<typeof testDatabases>['freshDb']) {
     const ix = createIndexer({
       chains: { local: { id: c.chainId, rpc: c.url, tipDistance: 3, pollingIntervalMs: 30, ...chainOpts } },
       ...freshDb(),
+      // Test files and outage tests overlap: the default 10 each can use up Postgres's 100 connections.
+      pool: { max: 3 },
       log: () => {},
       schema,
       contracts: { Counter: { abi: counterAbi, chain: 'local', address: COUNTER, startBlock: 0 } },
