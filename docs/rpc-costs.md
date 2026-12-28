@@ -2,9 +2,11 @@
 
 What an always-on indexer costs at different providers, and how to spend less.
 
+Prices are pay-as-you-go list prices, checked 2026-12-28, without free allowances or plan discounts.
+
 ## Following the tip
 
-`ws` subscribes to `newHeads`, so you pay for **every block on the chain**, whether or not it has your events. Providers price that very differently. Estimated cost of one always-on subscription for 30 days, in USD:
+`ws` subscribes to `newHeads`, so you pay for **every block on the chain**, even ones without your events. Estimated cost of one subscription for 30 days:
 
 | Chain | Blocks/day | Header message | Alchemy | dRPC | Ankr |
 |---|--:|--:|--:|--:|--:|
@@ -15,20 +17,16 @@ What an always-on indexer costs at different providers, and how to spend less.
 | Arbitrum One | 296,755 | 1,691 B | $286 (602M CU) | $53 (178M CU) | $89 |
 | Base | 432,000 | 1,846 B | $446 (957M CU) | $78 (259M CU) | $130 |
 
-Pay-as-you-go list prices, checked 2026-12-28. Free allowances and plan discounts are not applied. A CU is not the same unit across providers, so compare the dollars.
+- [Alchemy](https://www.alchemy.com/docs/reference/compute-unit-costs#webhooks-and-subscription-apis) charges 0.04 CU per byte, at [$0.50 per 1M CU](https://www.alchemy.com/pricing) ($0.45 above 300M a month).
+- [dRPC](https://drpc.org/docs/pricing/subscriptions/evm) charges 20 CU per block, at [$0.30 per 1M CU](https://drpc.org/docs/pricing/compute-units).
+- [Ankr](https://www.ankr.com/docs/rpc-service/pricing/) charges $0.00001 per block.
+- [Infura](https://docs.infura.io/concepts/websockets/) sells daily quotas instead, and uses 50 credits per block.
 
-- [Alchemy](https://www.alchemy.com/docs/reference/compute-unit-costs#webhooks-and-subscription-apis): 0.04 CU per byte delivered, at [$0.50 per 1M CU](https://www.alchemy.com/pricing) up to 300M a month and $0.45 above.
-- [dRPC](https://drpc.org/docs/pricing/subscriptions/evm): 20 CU per notification, at [$0.30 per 1M CU](https://drpc.org/docs/pricing/compute-units).
-- [Ankr](https://www.ankr.com/docs/rpc-service/pricing/): $0.00001 per notification.
-- [Infura](https://docs.infura.io/concepts/websockets/) isn't in the table because it sells daily credit quotas: 50 credits per block, so 0.36M credits a day on Ethereum and 21.6M on Base.
-
-These are calculated from published prices, not from bills. Block rates are averages over the preceding 0.7 to 7 days, and message sizes are medians from public endpoints. Block times change, and Alchemy's payload can differ from the one measured, so check your own usage page after a day. Not every provider serves every chain over websocket.
-
-The table covers heads only. Everything else goes to `rpc` over HTTP and is billed per request.
+These are calculated from recent block rates and header sizes measured on public endpoints, not from bills. Check your usage page after a day.
 
 ## HTTP requests
 
-USD per 1M requests, from the same price lists (Alchemy at its $0.50 rate):
+USD per 1M requests:
 
 | Method | Used for | Alchemy | dRPC | Ankr |
 |---|---|--:|--:|--:|
@@ -39,7 +37,7 @@ USD per 1M requests, from the same price lists (Alchemy at its $0.50 rate):
 
 ## `eth_getLogs` ranges
 
-A backfill needs about one request per allowed block range, more where logs are dense, so the range limit matters as much as the price:
+Backfills need about one request per allowed range, and more where logs are dense.
 
 | Plan | Blocks per request |
 |---|---|
@@ -47,11 +45,11 @@ A backfill needs about one request per allowed block range, more where logs are 
 | Alchemy free | 10 |
 | [dRPC](https://drpc.org/docs/ethereum-api/eventlogs/eth_getLogs) free | 100 |
 
-dRPC's paid limit isn't documented. Its [free plan](https://drpc.org/docs/pricing/plans) also has no websocket or archive access.
+dRPC doesn't document its paid limit. Its [free plan](https://drpc.org/docs/pricing/plans) has no websocket or archive access.
 
-At 10,000 blocks per request, samples of `examples/zksync-governance` took about 105 `eth_getLogs` per million blocks. That puts its full 39M-block history at roughly 5,000 requests, or $0.15 at Alchemy's prices. For most indexers, following the tip costs far more than the backfill.
+Backfills are usually cheap. The full 39M-block history of `examples/zksync-governance` needs roughly 5,000 requests, or $0.15 on Alchemy (extrapolated from samples).
 
 ## Spending less
 
-- **Use a different provider for `ws`.** `ws` and `rpc` are independent, so heads can come from whoever is cheapest: `{ id: 1, rpc: ALCHEMY_URL, ws: DRPC_WS_URL }`.
-- **Or drop `ws` and poll.** Set `pollingIntervalMs` to the delay you can accept. The default of 2 seconds is 1.3M requests a month before any other reads, which on a slow chain can cost more than the websocket. If blocks per poll approach `readiness.maxLagBlocks`, raise that too.
+- **Use a cheaper provider for `ws`.** It can differ from `rpc`: `{ id: 1, rpc: ALCHEMY_URL, ws: DRPC_WS_URL }`.
+- **Or drop `ws` and poll.** Set `pollingIntervalMs` to the delay you can accept. The 2-second default can cost more than a websocket on slow chains. On fast chains, raise `readiness.maxLagBlocks` if a poll can span more blocks than that.
