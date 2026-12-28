@@ -366,6 +366,8 @@ export type RawHeader = {
   parentHash: `0x${string}`
   timestamp: string
   logsBloom?: `0x${string}`
+  /** Set on heads delivered by the websocket: the HTTP endpoint may not have this block yet. */
+  fromWs?: true
 }
 
 /**
@@ -500,7 +502,7 @@ export class HeadWatcher {
         this.lastHeadAt = Date.now()
         const n = BigInt(d.params.result.number)
         if (n > this.wsHighest) this.wsHighest = n
-        this.deliver(d.params.result)
+        this.deliver({ ...d.params.result, fromWs: true })
       }
     }
     ws.onerror = () => {}

@@ -99,7 +99,7 @@ export type FactoryConfig = ({ address: Address | readonly Address[]; contract?:
    * - `'full'`: from the placement's `startBlock`, including events the child emitted before it was linked.
    *   During backfill every child is found first, so these are applied in chain order. A child found
    *   above the finalized block (or after a restart) has its earlier events delivered right after the
-   *   factory event that linked it, in their original order. See the README.
+   *   factory event that linked it, in their original order. See docs/factories.md.
    */
   history?: 'fromDiscovery' | 'full'
 }
@@ -813,15 +813,41 @@ class ChainSync {
     return { logs: trim ? out.filter((l) => BigInt(l.blockNumber) <= to) : out, to }
   }
 
-  /** eth_getLogs for one block by hash, in batches of 500 addresses. */
-  private async logsByHash(hash: `0x${string}`, addresses: string[], topics: string[], n: bigint): Promise<RawLog[]> {
+  /**
+   * eth_getLogs for one block by hash, in batches of 500 addresses. With `confirmBlock`, an empty
+   * first answer only counts if the endpoint has the block (see firstLogsOfNewBlock).
+   */
+  private async logsByHash(hash: `0x${string}`, addresses: string[], topics: string[], n: bigint, confirmBlock = false): Promise<RawLog[]> {
     const out: RawLog[] = []
     for (let i = 0; i < addresses.length; i += 500) {
-      const logs = await this.rpc.request<RawLog[]>('eth_getLogs', [{ blockHash: hash, address: addresses.slice(i, i + 500), topics: [topics] }], { unlimited: true })
+      const params = [{ blockHash: hash, address: addresses.slice(i, i + 500), topics: [topics] }]
+      const logs =
+        confirmBlock && i === 0 ? await this.firstLogsOfNewBlock(hash, params, n) : await this.rpc.request<RawLog[]>('eth_getLogs', params, { unlimited: true })
       if (logs.some((l) => l.blockHash !== hash)) throw new Error(`eth_getLogs by hash returned logs from another block at ${n}`)
       for (const l of logs) out.push(l)
     }
     return out
+  }
+
+  /**
+   * The websocket can announce a block before the HTTP endpoint has it (most likely when they are
+   * different providers). An endpoint that answers `[]` for a block it doesn't know would silently
+   * drop its events, so the block is requested in the same batch and empty logs are only trusted
+   * once it's there.
+   */
+  private async firstLogsOfNewBlock(hash: `0x${string}`, params: unknown[], n: bigint): Promise<RawLog[]> {
+    for (let attempt = 0; ; attempt++) {
+      const [block, logs] = await this.rpc.batch<any>([
+        { method: 'eth_getBlockByHash', params: [hash, false] },
+        { method: 'eth_getLogs', params },
+      ])
+      if (logs instanceof RpcError) throw logs
+      if (logs.length > 0) return logs
+      if (block instanceof RpcError) throw block
+      if (block) return logs
+      if (attempt >= 5 || this.stopped) throw new Error(`rpc doesn't have block ${n} (${hash}) announced by the websocket yet`)
+      await sleep(250 * 2 ** attempt)
+    }
   }
 
   /**
@@ -1459,7 +1485,7 @@ class ChainSync {
       let logs: RawLog[] = []
       this.metrics.tipBlocks++
       if (!this.cfg.useBloom || bloomMayMatch(h.logsBloom, addresses, topics)) {
-        logs = await this.logsByHash(h.hash, addresses, topics, n)
+        logs = await this.logsByHash(h.hash, addresses, topics, n, h.fromWs)
         logs = await this.resolveChildren(logs, n, n, { addresses, topics }, h.hash)
       } else {
         this.metrics.tipBlocksSkippedByBloom++
