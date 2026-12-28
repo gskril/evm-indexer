@@ -44,6 +44,8 @@ export class MockChain {
   wsSilent = false
   /** When true, every HTTP request fails with 503 (websocket heads still flow unless wsSilent). */
   rpcDown = false
+  /** HTTP doesn't know the newest N blocks by hash yet, and answers eth_getLogs for them with [] (a lagging provider). */
+  httpBehind = 0
   /** Reject ranged eth_getLogs returning more logs than this, like zkSync's public RPC (suggests a smaller range). */
   maxLogs = Infinity
   /** Reject ranged eth_getLogs spanning more blocks than this, like a provider's block-range limit. */
@@ -110,6 +112,7 @@ export class MockChain {
       case 'eth_blockNumber': return toHex(this.head())
       case 'eth_getCode': return '0x6000'
       case 'eth_getBlockByNumber': { const b = this.blockAt(params[0]); return b ? this.header(b, params[1]) : null }
+      case 'eth_getBlockByHash': { const b = this.blocks.find((x) => x.hash === params[0]); return b && b.number <= this.head() - this.httpBehind ? this.header(b, params[1]) : null }
       case 'eth_getTransactionCount': return this.archive && params[0] !== ARBOS ? toHex(Number(params[1]) + 1) : '0x0'
       case 'eth_getTransactionReceipt': {
         const sys = this.blocks.find((x) => keccak256(toHex(`sys${x.hash}`)) === params[0])
@@ -125,6 +128,7 @@ export class MockChain {
         if (f.blockHash) {
           const b = this.blocks.find((x) => x.hash === f.blockHash)
           if (!b) throw { code: -32000, message: 'unknown block' }
+          if (b.number > this.head() - this.httpBehind) return []
           bs = [b]
         } else bs = this.blocks.slice(Number(f.fromBlock), Number(f.toBlock) + 1)
         const logs = bs.flatMap((b) => this.rawLogs(b))

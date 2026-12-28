@@ -56,6 +56,22 @@ test('same-height replacement head seen over websocket triggers reorg', async ()
   expect(await state(ix)).toEqual(truth(c))
 })
 
+test('a block announced over websocket before http has it keeps its logs', async () => {
+  const c = chain(40, every3)
+  const ix = indexer(c, { ws: c.wsUrl, pollingIntervalMs: 60_000 })
+  await ix.start()
+  await until(() => ix.chain('local').headMode === 'ws' && at(ix) === BigInt(c.head()))
+  c.httpBehind = 1
+  const before = c.getLogsCalls.length
+  c.mine([{ who: A, amount: 5n }])
+  await until(() => c.getLogsCalls.length > before) // answered with [] for a block http doesn't know
+  await Bun.sleep(50)
+  expect(at(ix)).toBe(BigInt(c.head() - 1))
+  c.httpBehind = 0
+  await until(() => at(ix) === BigInt(c.head()))
+  expect(await state(ix)).toEqual(truth(c))
+})
+
 test('websocket drop falls back to http polling and keeps indexing', async () => {
   const c = chain(20)
   const ix = indexer(c, { ws: c.wsUrl, pollingIntervalMs: 30 })
