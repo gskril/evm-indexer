@@ -133,13 +133,13 @@ export class MockChain {
         } else bs = this.blocks.slice(Number(f.fromBlock), Number(f.toBlock) + 1)
         const logs = bs.flatMap((b) => this.rawLogs(b))
         // Preflight asks for unfiltered logs of a block; return a stub so the tx is found.
-        if (!addrs) return bs.map((b) => ({ logIndex: '0x0', transactionHash: keccak256(toHex(`tx${b.hash}`)) }))
+        if (!addrs && !f.topics) return bs.map((b) => ({ logIndex: '0x0', transactionHash: keccak256(toHex(`tx${b.hash}`)) }))
         const from = Number(f.fromBlock)
         if (!f.blockHash && Number(f.toBlock) - from + 1 > this.maxRange) {
           throw { code: -32602, message: `eth_getLogs is limited to a ${this.maxRange} block range` }
         }
         const t0 = f.topics?.[0] === undefined || f.topics[0] === null ? undefined : [f.topics[0]].flat()
-        const out = logs.filter((l) => addrs.includes(l.address) && (!t0 || t0.includes(l.topics[0])))
+        const out = logs.filter((l) => (!addrs || addrs.includes(l.address)) && (!t0 || t0.includes(l.topics[0])))
         if (!f.blockHash && out.length > this.maxLogs) {
           const end = Number(out[this.maxLogs - 1]!.blockNumber)
           throw { code: -32602, message: `Query returned more than ${this.maxLogs} results. Try with this block range [${toHex(from)}, ${toHex(Math.max(from, end - 1))}].` }

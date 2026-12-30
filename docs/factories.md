@@ -22,6 +22,8 @@ contracts: {
 
 Each child is added once, at its earliest link, even with cycles or several parents. Unlinking doesn't remove a child, and the zero address is ignored. Every 500 addresses add another `eth_getLogs` request per range.
 
+Use `factory.liveTopicOnly: true` for large sets of children with selective event topics. At the tip, the indexer requests those topics by block hash and checks emitting addresses locally. Common topics can increase response size. If the provider rejects the filter or exceeds the response limit, the indexer retries with address batches. Backfill continues to use address filters.
+
 ## `history`
 
 | Value | Which of a child's events are indexed |
