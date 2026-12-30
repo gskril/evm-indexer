@@ -102,6 +102,8 @@ export type FactoryConfig = ({ address: Address | readonly Address[]; contract?:
    *   factory event that linked it, in their original order. See docs/factories.md.
    */
   history?: 'fromDiscovery' | 'full'
+  /** Query known children's live events by topic and filter emitters locally. Useful for large factories with selective topics. */
+  liveTopicOnly?: boolean
 }
 
 export type ContractPlacement = {
@@ -309,7 +311,7 @@ function unscanned(scanned: Map<FactoryWatch, bigint>, w: FactoryWatch, boundary
   return lo <= hi ? [lo, hi] : undefined
 }
 type Filter = { key: string; address: string; topic: string; from: bigint; to: bigint }
-type FactoryPlacement = { addresses: string[]; contract?: string; event: AbiEvent; parameter: string; history: 'fromDiscovery' | 'full' }
+type FactoryPlacement = { liveTopicOnly?: boolean; addresses: string[]; contract?: string; event: AbiEvent; parameter: string; history: 'fromDiscovery' | 'full' }
 type Placement = { contract: string; abi: Abi; address: string[]; factory?: FactoryPlacement; startBlock: bigint; endBlock?: bigint; relativeStart: boolean }
 const MAX_BLOCK = BigInt(Number.MAX_SAFE_INTEGER)
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
@@ -321,7 +323,7 @@ function placements(contracts: Record<string, ContractConfig>, chainName: string
     const p: ContractPlacement | undefined = typeof c.chain === 'string' ? (c.chain === chainName ? (c as ContractPlacement) : undefined) : c.chain[chainName]
     if (!p) continue
     const f = p.factory
-    const factory: FactoryPlacement | undefined = f && { addresses: toList(f.address), contract: f.contract, event: f.event, parameter: f.parameter, history: f.history ?? 'fromDiscovery' }
+    const factory: FactoryPlacement | undefined = f && { liveTopicOnly: f.liveTopicOnly, addresses: toList(f.address), contract: f.contract, event: f.event, parameter: f.parameter, history: f.history ?? 'fromDiscovery' }
     out.push({ contract, abi: c.abi, address: toList(p.address), factory, startBlock: BigInt(p.startBlock), endBlock: p.endBlock === undefined ? undefined : BigInt(p.endBlock), relativeStart: BigInt(p.startBlock) < 0n })
   }
   return out
@@ -339,6 +341,7 @@ class ChainSync {
   finalized = 0n
   watcher?: HeadWatcher
   readonly metrics = { reorgs: 0, revertedWrites: 0, tipBlocks: 0, tipBlocksSkippedByBloom: 0, logs: 0, commitMs: 0 }
+  private topicOnlyContracts = new Set<string>()
   private placements: Placement[]
   private sources = new Map<string, Source[]>() // address -> sources
   private factories = new Map<string, FactoryWatch[]>() // address -> factory specs it is watched for
@@ -374,6 +377,7 @@ class ChainSync {
     for (const p of this.placements) {
       const f = p.factory
       if (!f) continue
+      if (f.liveTopicOnly) this.topicOnlyContracts.add(p.contract)
       if (f.addresses.length === 0 && !f.contract) throw new Error(`contract ${p.contract}: factory needs an address or a contract`)
       if (f.contract !== undefined && !this.placements.some((x) => x.contract === f.contract)) throw new Error(`contract ${p.contract}: factory contract ${f.contract} is not configured on chain ${name}`)
       if (f.history !== 'full' && f.history !== 'fromDiscovery') throw new Error(`contract ${p.contract}: factory.history must be 'full' or 'fromDiscovery'`)
@@ -829,6 +833,47 @@ class ChainSync {
     return out
   }
 
+  /** Follow the tip with address filters for fixed contracts and topic filters for opted-in children. */
+  private async liveLogs(hash: `0x${string}`, n: bigint, addresses: string[], topics: string[], confirmBlock?: boolean) {
+    if (!this.topicOnlyContracts.size) {
+      const logs = await this.logsByHash(hash, addresses, topics, n, confirmBlock)
+      return this.resolveChildren(logs, n, n, { addresses, topics }, hash)
+    }
+    const fixed: string[] = []
+    const children = new Set<string>()
+    const childTopics = new Set<string>()
+    for (const address of addresses) {
+      const sources = this.sources.get(address)
+      if (sources?.length && sources.every((s) => s.block !== undefined && this.topicOnlyContracts.has(s.contract))) {
+        children.add(address)
+        for (const topic of this.topicsOf(address, n, n)) childTopics.add(topic)
+      } else {
+        fixed.push(address)
+      }
+    }
+    const logs = await this.logsByHash(hash, fixed, topics, n, confirmBlock)
+    if (!children.size) return this.resolveChildren(logs, n, n, { addresses: fixed, topics }, hash)
+
+    const selectors = [...childTopics]
+    const params = [{ blockHash: hash, topics: [selectors] }]
+    let candidates: RawLog[]
+    try {
+      candidates = confirmBlock && !fixed.length
+        ? await this.firstLogsOfNewBlock(hash, params, n)
+        : await this.rpc.request<RawLog[]>('eth_getLogs', params)
+    } catch (err) {
+      // Some providers require addresses or cap responses to common topics.
+      if (!(err instanceof RpcError)) throw err
+      candidates = await this.logsByHash(hash, [...children], selectors, n, confirmBlock && !fixed.length)
+    }
+    for (const log of candidates) {
+      if (log.blockHash !== hash) throw new Error(`eth_getLogs by hash returned logs from another block at ${n}`)
+      if (children.has(log.address.toLowerCase())) logs.push(log)
+    }
+    // Only known emitters were retained. resolveChildren fetches newly discovered addresses by hash.
+    return this.resolveChildren(logs, n, n, { addresses: fixed, topics }, hash, { a: children, t: childTopics })
+  }
+
   /**
    * The websocket can announce a block before the HTTP endpoint has it (most likely when they are
    * different providers). An endpoint that answers `[]` for a block it doesn't know would silently
@@ -857,11 +902,12 @@ class ChainSync {
    * starts before `from` (late children) get it fetched and attached as late logs. Returns the
    * range's logs plus late logs; applyRange orders them.
    */
-  private async resolveChildren(logs: RawLog[], from: bigint, to: bigint, fetched: { addresses: string[]; topics: string[] }, byHash?: `0x${string}`): Promise<RawLog[]> {
+  private async resolveChildren(logs: RawLog[], from: bigint, to: bigint, fetched: { addresses: string[]; topics: string[] }, byHash?: `0x${string}`, childCoverage?: { a: Set<string>; t: Set<string> }): Promise<RawLog[]> {
     // With only static sources, the original filter stays complete. applyRange sorts the logs.
     if (this.factories.size === 0) return logs
     // Each request covers its address × topic product; a pair is covered if any request had both.
     const requests = [{ a: new Set(fetched.addresses), t: new Set(fetched.topics) }]
+    if (childCoverage) requests.push(childCoverage)
     const covered = (a: string, t: string) => requests.some((r) => r.a.has(a) && r.t.has(t))
     let all = logs
     const late = new Map<string, RawLog>()
@@ -1485,8 +1531,7 @@ class ChainSync {
       let logs: RawLog[] = []
       this.metrics.tipBlocks++
       if (!this.cfg.useBloom || bloomMayMatch(h.logsBloom, addresses, topics)) {
-        logs = await this.logsByHash(h.hash, addresses, topics, n, h.fromWs)
-        logs = await this.resolveChildren(logs, n, n, { addresses, topics }, h.hash)
+        logs = await this.liveLogs(h.hash, n, addresses, topics, h.fromWs)
       } else {
         this.metrics.tipBlocksSkippedByBloom++
       }

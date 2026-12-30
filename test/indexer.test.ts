@@ -974,14 +974,14 @@ const regSchema = {
 }
 
 /** A recursive Registry seeded with ROOT. `order` receives Inc amounts in handler order. */
-function registryIndexer(c: MockChain, opts: Record<string, any> = {}, history?: 'full' | 'fromDiscovery', order: bigint[] = []) {
+function registryIndexer(c: MockChain, opts: Record<string, any> = {}, history?: 'full' | 'fromDiscovery', order: bigint[] = [], liveTopicOnly = false) {
   const { chainOpts, rest } = split(opts)
   const ix = createIndexer({
     chains: { local: { id: c.chainId, rpc: c.url, tipDistance: 3, pollingIntervalMs: 30, ...chainOpts } },
     ...freshDb(),
     log: () => {},
     schema: regSchema,
-    contracts: { Registry: { abi: registryAbi, chain: 'local', address: ROOT, startBlock: 0, factory: { contract: 'Registry', event: registryAbi[1], parameter: 'child', history } } },
+    contracts: { Registry: { abi: registryAbi, chain: 'local', address: ROOT, startBlock: 0, factory: { contract: 'Registry', event: registryAbi[1], parameter: 'child', history, liveTopicOnly } } },
     ...rest,
   })
   ix.on('Registry:Inc', async ({ event, db }) => {
@@ -1027,6 +1027,23 @@ test('recursive factory: a whole chain created in one block (one transaction) re
   // Same-block logs before the link are in the discovery block, so they count too.
   expect(order).toEqual([1n, 2n, 3n, 4n, 10n, 11n])
   expect(await childSet(ix, c)).toEqual([RA, RB, RC, RD, RE, reg(6)])
+})
+
+test('topic-only tip logs keep known children and resolve same-block links in order', async () => {
+  const c = chain(10, logsAt({ 2: [link(ROOT, RA)] }))
+  const order: bigint[] = []
+  const ix = registryIndexer(c, {}, undefined, order, true)
+  await ix.start()
+  const before = c.getLogsCalls.length
+  c.mine([inc(RB, 1n), inc(RC, 99n), inc(RA, 2n), link(RA, RB), inc(RB, 3n), inc(ROOT, 4n)])
+  await until(() => at(ix) === BigInt(c.head()))
+  expect(order).toEqual([1n, 2n, 3n, 4n])
+  const queries = c.getLogsCalls.slice(before).filter((q) => q.blockHash)
+  expect(queries.map((q) => q.address)).toEqual([[ROOT], undefined, [RB]])
+  expect(queries[1].topics[0]).toContain(INC)
+  c.reorg(1, [[inc(RB, 50n), inc(RA, 5n)]])
+  await until(() => metrics(ix).reorgs > 0 && at(ix) === BigInt(c.head()))
+  expect(await amounts(ix)).toEqual([5n])
 })
 
 test('recursive factory: cycles and a child linked by several parents are deduplicated', async () => {
